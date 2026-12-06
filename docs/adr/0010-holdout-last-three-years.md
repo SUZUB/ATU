@@ -26,3 +26,19 @@ Status: Accepted (owner decision 1, 2026-12-06) · Frozen in `configs/protocol.y
   rule) read the whole cache, including what is now holdout. That was price/volume QA, not
   modelling, and no strategy result was computed on it. The owner was told on 2026-12-06.
 - Liquidity exception: see ADR 0012.
+
+## Exception: audited liquidity path (owner decision, 2026-12-06)
+The cost-tier calibration (ADR 0012) may read the latest 60 sessions. That is allowed only
+under these conditions:
+- It reads through one narrow path, `BarCache.read_dollar_volume(ticker, since)`.
+  - It returns a single Series of daily dollar volume (raw close x shares).
+  - No price column leaves the method, and every call is logged ("audited liquidity read").
+- It reads only that, plus Alpaca quotes and asset flags. It never reads prices or returns.
+- Tests in `tests/datasets/test_liquidity_exception.py` check that:
+  - the output carries no prices;
+  - only `atu2 data spreads` calls the path;
+  - the calibration code imports and calls no return function and no general reader;
+  - the general guard still refuses holdout dates.
+
+The general guard (`HoldoutGuard`, `BarCache.read(before=...)`) is unchanged. No other code
+may read holdout dates before `atu2 evaluate --final`.

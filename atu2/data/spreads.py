@@ -12,7 +12,8 @@ flagged as likely hard to borrow when it is not shortable or not easy to borrow.
 
 Liquidity exception (ADR 0012, owner's decision 3): the window is the latest 60 sessions,
 which lie in the holdout period. Only close x volume (for ranking) and quotes are read, never
-returns, and only by this command. Nothing here is used until the owner approves the table
+returns,
+and only through BarCache.read_dollar_volume (the audited path). Nothing here is used until the owner approves the table
 into configs/cost_tiers.yaml.
 """
 

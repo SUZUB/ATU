@@ -122,6 +122,7 @@ def test_read_before_and_liquidity_reader(tmp_path):
     cut = bars.index[40]
     early = cache.read("AAA", before=cut)
     assert early.index[-1] < cut and len(early) == 40
-    liq = cache.read_liquidity("AAA", since=cut)
-    assert list(liq.columns) == ["close", "volume"] and liq.index[0] == cut and len(liq) == 20
-    assert cache.read_liquidity("ZZZ", since=cut) is None
+    dv = cache.read_dollar_volume("AAA", since=cut)
+    assert dv.name == "dollar_volume" and dv.index[0] == cut and len(dv) == 20
+    assert dv.iloc[0] == bars.loc[cut, "close"] * bars.loc[cut, "volume"]
+    assert cache.read_dollar_volume("ZZZ", since=cut) is None
