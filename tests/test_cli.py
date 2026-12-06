@@ -1,5 +1,6 @@
 """FR-22 (data commands): each command runs end to end offline; no key ever reaches the output."""
 
+import json
 from pathlib import Path
 
 import pandas as pd
@@ -8,6 +9,7 @@ import yaml
 
 from atu2 import cli
 from atu2.core.credentials import CREDENTIAL_ENV_VARS
+from atu2.core.errors import SourceUnavailableError
 from tests.data.fakes import CREDS, FakeAlpaca, FakeStooq, client, make_bars
 
 REPO = Path(__file__).resolve().parents[1]
@@ -136,3 +138,38 @@ def test_real_client_factory_uses_config():
     c = cli.make_client(cfg, CREDS)
     assert (c.feed, c.chunk_years, c.settle_time) == ("sip", 5, "20:00") and c.http is None
     assert cli.make_second_source(cfg).name == "stooq"
+
+
+class _DownSource:
+    """Second source that is unreachable, like Stooq on the first real run."""
+
+    name = "down"
+
+    def __init__(self):
+        self.calls = 0
+
+    def daily_closes(self, ticker, start, end):
+        self.calls += 1
+        raise SourceUnavailableError(f"{ticker}: HTTP 404 from down")
+
+
+def test_unavailable_cross_check_source_is_not_a_failure(setup, capsys, monkeypatch):
+    _, common, tmp = setup
+    down = _DownSource()
+    monkeypatch.setattr(cli, "make_second_source", lambda c: down)
+    code, out = run(capsys, "data", "download", *common, "--tickers", *TICKERS)
+    assert code == 0, out
+    assert "3/3 ok" in out and "PROBLEMS" not in out and "FAIL" not in out
+    assert out.count("source unavailable") >= 3 and "3 ticker(s) not cross-checked" in out
+    assert down.calls == 1  # an unreachable source is asked once, not once per ticker
+    report = json.loads(next((tmp / "data" / "reports").glob("download_*.json")).read_text(encoding="utf-8"))
+    assert report["failed"] == [] and report["cross_check_unavailable"] == TICKERS
+
+
+def test_unavailable_source_does_not_hide_validation_failures(setup, capsys, monkeypatch):
+    fake, common, _ = setup
+    fake.data["TLT"] = fake.data["TLT"].copy()
+    fake.data["TLT"].iloc[100:, fake.data["TLT"].columns.get_loc("adj_close")] *= 1.5
+    monkeypatch.setattr(cli, "make_second_source", lambda c: _DownSource())
+    code, out = run(capsys, "data", "download", *common, "--tickers", "SPY", "TLT")
+    assert code == 1 and "PROBLEMS: TLT" in out and "source unavailable" in out

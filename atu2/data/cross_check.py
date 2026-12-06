@@ -6,8 +6,11 @@ adjustment base between providers does not matter; a day disagrees when the abso
 return difference exceeds `return_tolerance`, and the check fails when more than
 `max_mismatch_share` of the overlapping days disagree.
 
-Not verified against the live Stooq service yet (tests use recorded CSV fixtures only):
-Stooq's adjustment convention for US ETFs is to be confirmed on the first real run.
+A source that cannot be reached, or that answers with something other than a price CSV,
+raises `SourceUnavailableError`: that is "source unavailable", not a mismatch (ADR 0009).
+First real run (2026-12-06): Stooq answered HTTP 404 for all 40 tickers, and a single manual
+request got HTTP 200 with a JavaScript browser-check page instead of CSV. Stooq is therefore
+unusable for automated download; a replacement is proposed in ADR 0009.
 """
 
 import io
@@ -17,7 +20,7 @@ from typing import Protocol
 import numpy as np
 import pandas as pd
 
-from atu2.core.errors import CrossCheckError, DataSourceError
+from atu2.core.errors import CrossCheckError, SourceUnavailableError
 from atu2.data.alpaca_client import HttpClient, requests_client
 from atu2.data.settings import CrossCheckSettings
 
@@ -46,10 +49,10 @@ class StooqSource:
         params = {"s": f"{ticker.lower()}.us", "i": "d", "d1": start.strftime("%Y%m%d"), "d2": end.strftime("%Y%m%d")}
         resp = http.get(STOOQ_URL, headers={}, params=params, timeout=30)
         if int(resp.status_code) != 200:
-            raise DataSourceError(f"{ticker}: HTTP {resp.status_code} from Stooq")
+            raise SourceUnavailableError(f"{ticker}: HTTP {resp.status_code} from Stooq")
         text = resp.text or ""
         if not text.lower().startswith("date,"):
-            raise DataSourceError(f"{ticker}: Stooq returned no CSV ({text[:60]!r})")
+            raise SourceUnavailableError(f"{ticker}: Stooq returned no CSV ({text[:60]!r})")
         df = pd.read_csv(io.StringIO(text))
         s = pd.Series(
             df["Close"].astype(float).to_numpy(), index=pd.DatetimeIndex(pd.to_datetime(df["Date"]), name="date")
@@ -95,7 +98,10 @@ def compare_closes(
 def cross_check(
     ticker: str, bars: pd.DataFrame, source: DailyPriceSource, settings: CrossCheckSettings
 ) -> CrossCheckResult:
-    """Fetches the second source and raises CrossCheckError when the comparison fails."""
+    """
+    Fetches the second source and raises CrossCheckError when the comparison fails.
+    SourceUnavailableError (source down or not serving CSV) passes through unchanged.
+    """
     closes = source.daily_closes(ticker, bars.index[0], bars.index[-1])
     result = compare_closes(ticker, bars["adj_close"], closes, settings, source.name)
     if result.overlap_days < settings.min_overlap_days:

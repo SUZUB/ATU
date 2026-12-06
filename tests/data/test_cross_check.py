@@ -3,7 +3,7 @@
 import pandas as pd
 import pytest
 
-from atu2.core.errors import CrossCheckError, DataSourceError
+from atu2.core.errors import CrossCheckError, DataSourceError, SourceUnavailableError
 from atu2.data.cross_check import StooqSource, compare_closes, cross_check
 from atu2.data.settings import CrossCheckSettings
 from tests.data.fakes import FIXTURES, FakeResponse, FakeStooq, make_bars
@@ -59,3 +59,17 @@ def test_too_little_overlap_fails():
         cross_check("AAA", bars, FakeStooq({"AAA": bars["adj_close"].iloc[:50]}), S)
     r = compare_closes("AAA", bars["adj_close"], bars["adj_close"].iloc[:0], S, "x")
     assert not r.passed and r.overlap_days == 0 and r.as_dict()["ticker"] == "AAA"
+
+
+@pytest.mark.parametrize(
+    "status,text",
+    [
+        (404, ""),  # what the first real run got for every ticker
+        (200, "<html><body>This site requires JavaScript to verify your browser"),  # bot check page
+    ],
+)
+def test_unreachable_stooq_is_source_unavailable_not_a_mismatch(status, text):
+    bars = make_bars(n_days=300)
+    with pytest.raises(SourceUnavailableError) as err:
+        cross_check("SPY", bars, StooqSource(http=_Http(status, text)), S)
+    assert not isinstance(err.value, CrossCheckError)

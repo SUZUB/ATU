@@ -20,7 +20,14 @@ from typing import Any
 import pandas as pd
 
 from atu2.core.credentials import AlpacaCredentials, alpaca_credentials
-from atu2.core.errors import ATUError, ConfigError, ConflictingCredentialError, DataError, MissingSecretError
+from atu2.core.errors import (
+    ATUError,
+    ConfigError,
+    ConflictingCredentialError,
+    DataError,
+    MissingSecretError,
+    SourceUnavailableError,
+)
 from atu2.core.logging import configure_logging, get_logger, new_run_id
 from atu2.data.alpaca_client import AlpacaDailyClient, last_complete_session
 from atu2.data.cache import BarCache, update_ticker
@@ -32,6 +39,7 @@ from atu2.data.validators import findings
 DEFAULT_DATA_CONFIG = "configs/data.yaml"
 DEFAULT_UNIVERSE = "configs/universe.yaml"
 PROBE_TICKER = "SPY"
+SOURCE_UNAVAILABLE = "source unavailable"
 
 log = get_logger("cli")
 
@@ -89,6 +97,30 @@ def _validate_cache(cfg: DataConfig, cache: BarCache, tickers: Sequence[str]) ->
     return rows, n_err
 
 
+def _cross_check_row(
+    row: dict[str, Any], bars: pd.DataFrame, source: DailyPriceSource | None, cfg: DataConfig, source_down: str | None
+) -> str | None:
+    """
+    Fills row["cross_check_status"] (ok / FAIL / source unavailable / skipped) and returns the
+    reason the source is down, if it is. A down source is asked once, not once per ticker (ADR 0009).
+    """
+    t = row["ticker"]
+    if source is None:
+        row["cross_check_status"] = "skipped"
+    elif source_down is not None:
+        row["cross_check_status"] = f"{SOURCE_UNAVAILABLE} (not asked again)"
+    else:
+        try:
+            row["cross_check"] = cross_check(t, bars, source, cfg.cross_check).as_dict()
+            row["cross_check_status"] = "ok"
+        except SourceUnavailableError as e:
+            row["cross_check_status"] = f"{SOURCE_UNAVAILABLE}: {e}"
+            return str(e)
+        except DataError as e:
+            row["cross_check_status"] = f"FAIL: {e}"
+    return source_down
+
+
 # ----------------------------------------------------------------- commands
 def cmd_download(args: argparse.Namespace, cfg: DataConfig) -> int:
     """Downloads or updates every ticker, then validates and cross-checks it."""
@@ -109,6 +141,7 @@ def cmd_download(args: argparse.Namespace, cfg: DataConfig) -> int:
     cache = _cache_for(cfg, client.feed)
     source = make_second_source(cfg) if cfg.cross_check.enabled and not args.no_cross_check else None
 
+    source_down: str | None = None  # first "source unavailable" reason; the source is not asked again
     results: list[dict[str, Any]] = []
     _out(f"{'ticker':<7}{'action':<12}{'rows':>6}{'new':>6}  {'first':<11}{'last':<11}{'validation':<11}cross-check")
     for t in tickers:
@@ -130,14 +163,7 @@ def cmd_download(args: argparse.Namespace, cfg: DataConfig) -> int:
             errs = [f.message for f in found if f.severity == "error"]
             row["validation"] = "FAIL" if errs else "ok"
             row["findings"] = [f.as_dict() for f in found]
-            if source is not None:
-                try:
-                    row["cross_check"] = cross_check(t, bars, source, cfg.cross_check).as_dict()
-                    row["cross_check_status"] = "ok"
-                except DataError as e:
-                    row["cross_check_status"] = f"FAIL: {e}"
-            else:
-                row["cross_check_status"] = "skipped"
+            source_down = _cross_check_row(row, bars, source, cfg, source_down)
         except ATUError as e:
             row.update({"action": "error", "validation": "FAIL", "error": str(e), "cross_check_status": "-"})
         results.append(row)
@@ -151,6 +177,8 @@ def cmd_download(args: argparse.Namespace, cfg: DataConfig) -> int:
     failed = [
         r["ticker"] for r in results if r["validation"] != "ok" or str(r["cross_check_status"]).startswith("FAIL")
     ]
+    # an unreachable second source says nothing about the data: reported, not counted as a failure
+    unavailable = [r["ticker"] for r in results if str(r["cross_check_status"]).startswith(SOURCE_UNAVAILABLE)]
     report = _write_report(
         cfg,
         f"download_{new_run_id()}",
@@ -159,12 +187,18 @@ def cmd_download(args: argparse.Namespace, cfg: DataConfig) -> int:
             "requests": client.requests_made,
             "tickers": results,
             "failed": failed,
+            "cross_check_unavailable": unavailable,
         },
     )
     _out(
         f"\nfeed {client.feed}, {client.requests_made} requests, {len(tickers) - len(failed)}/{len(tickers)} ok; "
         f"report: {report}"
     )
+    if unavailable and source is not None:
+        _out(
+            f"NOTE: cross-check {SOURCE_UNAVAILABLE} ({source.name}: {source_down}); "
+            f"{len(unavailable)} ticker(s) not cross-checked, not counted as failures (ADR 0009)"
+        )
     if failed:
         _out(f"PROBLEMS: {', '.join(failed)} (run 'atu2 data validate' for details)")
     return 1 if failed else 0
