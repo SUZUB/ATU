@@ -26,6 +26,14 @@ def test_plan_is_frozen_and_within_the_trial_cap(tmp_path):
     plan = load_plan(PLAN_PATH, REPO / "configs" / "experiment_plan.sha256")
     assert worst_case_new_trials(plan) == plan.trials.worst_case_new == 32
     assert 40 + plan.trials.worst_case_new <= plan.trials.cap == 100
+    # amendment 1 (ADR 0020): 9 seeds everywhere, stop rule on seed medians, Kronos cutoff and M5b slice
+    assert plan.version == 2
+    assert plan.phases.phase1.seeds == plan.phases.phase2.seeds == plan.phases.phase3.seeds == tuple(range(1, 10))
+    assert plan.stop_rules.max_plausible_net_sharpe == 2.0
+    assert set(plan.stop_rules.applies_to) == {"per_fold_seed_median", "stitched_seed_median"}
+    assert plan.kronos.pretraining_data_cutoff == "2024-06-30" and plan.kronos.pretraining_includes_us_etfs
+    assert plan.m5b.kronos_post_cutoff_slice_start == "2024-07-01"
+    assert plan.trials.identity_plan_hash.startswith("792be19f")
     assert all(len(s) <= 3 for s in plan.models.values())
     assert plan.folds.embargo_sessions == 21 and plan.loss.cost_bps == 2.0 and plan.loss.max_gross_exposure == 2.0
     (tmp_path / "configs").mkdir()
@@ -39,6 +47,11 @@ def test_plan_is_frozen_and_within_the_trial_cap(tmp_path):
         load_plan(tmp_path / "configs" / "p.yaml", REPO / "configs" / "experiment_plan.sha256")
     data = yaml.safe_load(PLAN_PATH.read_text(encoding="utf-8"))
     data["models"]["lstm"]["xl"] = {"hidden": 128, "dropout": 0.3}
+    (tmp_path / "configs" / "p.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
+    with pytest.raises(ConfigTypeError):
+        load_plan(tmp_path / "configs" / "p.yaml")
+    data = yaml.safe_load(PLAN_PATH.read_text(encoding="utf-8"))
+    data["m5b"]["kronos_post_cutoff_slice_start"] = "2024-06-01"  # inside the pretraining period
     (tmp_path / "configs" / "p.yaml").write_text(yaml.safe_dump(data), encoding="utf-8")
     with pytest.raises(ConfigTypeError):
         load_plan(tmp_path / "configs" / "p.yaml")
@@ -84,11 +97,50 @@ def test_stop_rule_and_trial_cap():
         m5a._check_plausible(ctx, "x", {**ok, "fold_sharpe": {"V1": 2.5, "V2": 0, "V3": 0}})
     with pytest.raises(m5a.ImplausibleResultError):
         m5a._check_plausible(ctx, "x", {**ok, "sharpe": {"2": 2.01}})
+
+    # ADR 0020: one seed above the limit is a flag, not a stop; the medians decide
+    def seed_metrics(stitched, v1):
+        block = {"sharpe": v1, "ann_return": 0.1, "ann_vol": 0.1, "gross": 0.5}
+        return {"sharpe": {"2": stitched}, "fold_sharpe": {"V1": v1, "V2": 0.1, "V3": 0.2}, "folds": {"V1": block}}
+
+    per_seed = {1: seed_metrics(0.9, 2.09), 2: seed_metrics(0.1, 1.1), 3: seed_metrics(0.5, 1.3)}
+    assert m5a._above(ctx, per_seed[1]) == ["V1"] and m5a._above(ctx, per_seed[2]) == []
+    summary = m5a.summarise(per_seed, seed_metrics(0.6, 1.5))
+    assert summary["fold_sharpe"]["V1"] == 1.3 and summary["sharpe"]["2"] == 0.5
+    assert summary["mean"]["fold_sharpe"]["V1"] == pytest.approx((2.09 + 1.1 + 1.3) / 3)
+    assert summary["sharpe_spread"]["2"] == [0.1, 0.9] and summary["seed_averaged"]["sharpe"]["2"] == 0.6
+    m5a._check_plausible(ctx, "x", summary)
+    per_seed[2] = seed_metrics(0.1, 2.2)
+    with pytest.raises(m5a.ImplausibleResultError):
+        m5a._check_plausible(ctx, "x", m5a.summarise(per_seed, seed_metrics(0.6, 1.5)))
     frames = [pd.DataFrame([[1.0, np.nan]]), pd.DataFrame([[3.0, 1.0]])]
     assert m5a.mean_frames(frames).iloc[0, 0] == 2.0 and np.isnan(m5a.mean_frames(frames).iloc[0, 1])
 
 
-def _tiny_plan(tmp_path: Path, cap: int) -> tuple[Path, Path]:
+class _Registry:
+    def __init__(self, entries):
+        self._e = entries
+
+    def entries(self):
+        return self._e
+
+
+def test_projected_trial_count_counts_directions_and_stops_above_the_cap():
+    plan = load_plan(PLAN_PATH)
+    said = []
+    base = [{"config_hash": f"b{i}", "details": {"experiment": "m2"}} for i in range(40)]
+    done = [{"config_hash": f"m{i}", "details": {"experiment": "m5a"}} for i in range(5)]
+    seeds = [{"config_hash": "m0", "details": {"experiment": "m5a"}}] * 8  # seeds do not add trials
+    ctx = type("C", (), {"plan": plan, "registry": _Registry(base + done + seeds), "say": said.append})()
+    p = m5a.check_projection(ctx)
+    assert p == {"outside_m5a": 40, "m5a_logged": 5, "m5a_planned": 32, "projected_total": 72, "cap": 100}
+    assert "72" in said[0]
+    ctx.registry = _Registry(base + [{"config_hash": f"x{i}", "details": {}} for i in range(30)])
+    with pytest.raises(m5a.TrialCapError):
+        m5a.check_projection(ctx)
+
+
+def _tiny_plan(tmp_path: Path, cap: int, limit: float = 99.0, seeds: tuple[int, ...] = (1,)) -> tuple[Path, Path]:
     data = yaml.safe_load(PLAN_PATH.read_text(encoding="utf-8"))
     data["training"].update(window_days=5, block_days=21, blocks_per_step=2, max_epochs=2, patience=1, torch_threads=1)
     data["models"] = {
@@ -96,13 +148,13 @@ def _tiny_plan(tmp_path: Path, cap: int) -> tuple[Path, Path]:
         "momentum_transformer": {"s": {"hidden": 4, "heads": 2, "dropout": 0.1}},
         "cross_sectional_net": {"s": {"hidden": 4, "heads": 2, "layers": 1, "dropout": 0.1}},
     }
-    data["phases"]["phase1"]["seeds"] = [1]
+    data["phases"]["phase1"]["seeds"] = list(seeds)
     data["phases"]["phase2"].update(
         seeds=[1], candidates={"lstm": ["m"], "momentum_transformer": ["s"], "cross_sectional_net": ["s"]}
     )
     data["phases"]["phase3"]["seeds"] = [1, 2]
     data["trials"].update(cap=cap, worst_case_new=2 * (5 + 2 + 1))
-    data["stop_rules"]["max_plausible_net_sharpe"] = 99.0  # synthetic trends are allowed to be strong
+    data["stop_rules"]["max_plausible_net_sharpe"] = limit  # synthetic trends are allowed to be strong
     (tmp_path / "configs").mkdir(parents=True, exist_ok=True)
     (tmp_path / "docs").mkdir(parents=True, exist_ok=True)
     shutil.copy(REPO / "docs" / "experiment_plan.md", tmp_path / "docs" / "experiment_plan.md")
@@ -137,9 +189,13 @@ def test_t_e2e_three_phases_on_a_synthetic_market(tmp_path, capsys):
     out = tmp_path / "runs" / "m5a"
     report = (out / "report.md").read_text(encoding="utf-8")
     assert "Phase 1" in report and "proposed ensemble" in report and "tsmom/long_short" in report
+    assert "seed-avg" in report and "Baselines per fold" in report and "ann vol" in report
     p1 = json.loads((out / "phase1.json").read_text(encoding="utf-8"))
     assert p1["adopted_base"] in ("A", "B", "C") and set(p1["results"]) == {"A", "B", "C", "F", "P"}
     assert p1["decisions"][-1]["challenger"] == "F" and "vs_placebo_fold_wins" in p1["decisions"][-1]
+    assert set(p1["baselines"]["tsmom/long_short"]["folds"]) == {"V1", "V2", "V3"}
+    a = p1["results"]["A"]["long_short"]
+    assert {"median", "mean", "seed_averaged"} <= set(a) and {"ann_return", "ann_vol", "gross"} <= set(a["folds"]["V1"])
     p3 = json.loads((out / "phase3.json").read_text(encoding="utf-8"))
     assert 2 <= len(p3["members"]) <= 3 and set(p3["baselines"]) >= {"tsmom/long_short", "macd/long_flat"}
     assert p3["long_short"]["last"] <= "2023-12-04" and p3["long_short"]["first"] >= "2020-01-02"
@@ -169,3 +225,53 @@ def test_t_e2e_three_phases_on_a_synthetic_market(tmp_path, capsys):
         "1",
     ]
     assert main(["train", "--phase", "1", *capped]) == 4
+
+
+def _cli_args(tmp_path: Path, plan: Path, record: Path, runs: str) -> list[str]:
+    return [
+        "--data-dir",
+        str(tmp_path / "cache"),
+        "--all-cached",
+        "--plan",
+        str(plan),
+        "--plan-record",
+        str(record),
+        "--runs-dir",
+        str(tmp_path / runs),
+        "--workers",
+        "1",
+    ]
+
+
+def _cached_market(tmp_path: Path) -> None:
+    market = planted_trend(n_assets=4, n_days=2000, seed=5, start="2016-01-04")
+    market = replace(market, prices=market.prices.rename(columns={"A00": "SPY"}))
+    write_cache(market, tmp_path / "cache", seed=5)
+
+
+def test_flagged_seeds_get_a_leakage_recheck_and_the_median_stop_is_logged(tmp_path, capsys):
+    """ADR 0020: a seed above the limit triggers the re-check (passes on clean inputs); the medians stop."""
+    _cached_market(tmp_path)
+    plan, record = _tiny_plan(tmp_path, cap=100, limit=-99.0, seeds=(1, 2))
+    assert main(["train", "--phase", "1", *_cli_args(tmp_path, plan, record, "runs")]) == 3
+    out = capsys.readouterr().out
+    assert "FLAG lstm-m-A" in out and "leakage re-check passed" in out and "STOP:" in out
+    entries = (tmp_path / "runs" / "registry.jsonl").read_text(encoding="utf-8").splitlines()
+    assert len(entries) == 2  # both seeds of long/short are logged before the stop (they count as a trial)
+
+
+def test_leakage_recheck_catches_look_ahead_inputs(tmp_path, capsys, monkeypatch):
+    """A planted look-ahead input (tomorrow's close) fails the re-check and stops the run."""
+    _cached_market(tmp_path)
+    plan, record = _tiny_plan(tmp_path, cap=100, limit=-99.0)
+    clean = m5a.raw_inputs
+
+    def leaky(ctx, cand):
+        x = clean(ctx, cand)
+        ahead = ctx.prices.adj_close.pct_change().shift(-1).to_numpy(dtype=np.float32)
+        return np.concatenate([x, ahead[:, :, None]], axis=-1)
+
+    monkeypatch.setattr(m5a, "raw_inputs", leaky)
+    assert main(["train", "--phase", "1", *_cli_args(tmp_path, plan, record, "runs")]) == 3
+    out = capsys.readouterr().out
+    assert "leakage re-check FAILED" in out and "STOP:" in out

@@ -639,6 +639,8 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
         kronos_path=Path(args.kronos_cache),
         workers=args.workers,
         say=_out,
+        kronos_code=Path(args.kronos_code),
+        kronos_weights=Path(args.kronos_weights),
     )
     _out(
         f"phase {args.phase}: {len(prices.tickers)} assets, development data to {prices.dates[-1].date()}; "
@@ -651,8 +653,9 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
         return 0
     phase = {1: m5a.phase1, 2: m5a.phase2, 3: m5a.phase3}[args.phase]
     try:
+        m5a.check_projection(ctx)
         phase(ctx)
-    except m5a.ImplausibleResultError as e:
+    except (m5a.ImplausibleResultError, m5a.LeakageError) as e:
         _out(f"STOP: {e}")
         return EXIT_IMPLAUSIBLE
     except m5a.TrialCapError as e:
@@ -732,6 +735,8 @@ def _add_model_commands(sub: Any) -> None:
         "--phase", type=int, choices=[0, 1, 2, 3], required=True, help="1-3 run a phase; 0 writes the report"
     )
     p.add_argument("--kronos-cache", default=DEFAULT_KRONOS_CACHE, help="output of `atu2 kronos-cache`")
+    p.add_argument("--kronos-code", default="data/external/kronos", help="pinned Kronos code (leakage re-checks)")
+    p.add_argument("--kronos-weights", default="data/external/hf", help="pinned Kronos weights (leakage re-checks)")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
     p.set_defaults(func=cmd_train)
 

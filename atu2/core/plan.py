@@ -105,6 +105,7 @@ class KronosPlan:
     decoding: Literal["greedy"]
     clip: float
     pretraining_data_cutoff: str
+    pretraining_includes_us_etfs: bool
 
 
 @dataclass(frozen=True)
@@ -160,15 +161,37 @@ class TrialPlan:
     """Trial accounting: registry total cap, baselines included."""
 
     cap: int
+    identity_plan_hash: str
     long_flat_counts_separately: bool
     worst_case_new: int
 
 
 @dataclass(frozen=True)
 class StopRules:
-    """Validation net Sharpe at the central cost above this is a bug."""
+    """
+    Validation net Sharpe at the central cost above the limit (ADR 0020): a stop when the per-fold
+    or stitched median across seeds exceeds it; a single seed above it triggers a leakage re-check.
+    """
 
     max_plausible_net_sharpe: float
+    applies_to: tuple[Literal["per_fold_seed_median", "stitched_seed_median"], ...]
+    single_seed_above: Literal["leakage_recheck"]
+
+
+@dataclass(frozen=True)
+class ReportingPlan:
+    """What every M5a table shows (ADR 0020)."""
+
+    seed_statistics: tuple[Literal["mean", "median", "seed_averaged_positions"], ...]
+    with_every_sharpe: tuple[Literal["ann_return", "ann_vol", "gross_exposure"], ...]
+    baselines_per_fold: bool
+
+
+@dataclass(frozen=True)
+class M5bPlan:
+    """Pre-registered M5b reporting: Kronos candidates also on the holdout slice after its cutoff."""
+
+    kronos_post_cutoff_slice_start: str
 
 
 @dataclass(frozen=True)
@@ -177,6 +200,7 @@ class ExperimentPlan:
 
     version: int
     decided: str
+    amended: str
     folds: FoldPlan
     loss: LossPlan
     training: TrainingPlan
@@ -186,6 +210,8 @@ class ExperimentPlan:
     selection: SelectionPlan
     trials: TrialPlan
     stop_rules: StopRules
+    reporting: ReportingPlan
+    m5b: M5bPlan
 
     def validate(self) -> None:
         """At most 3 settings per model; every phase-2 setting exists; the worst case fits the cap."""
@@ -198,6 +224,8 @@ class ExperimentPlan:
                 raise ConfigTypeError(f"phases.phase2.{name}: unknown settings {sorted(missing)}")
         if self.phases.phase1.setting not in self.models.get(self.phases.phase1.model, {}):
             raise ConfigTypeError("phases.phase1.setting is not a setting of its model")
+        if pd.Timestamp(self.m5b.kronos_post_cutoff_slice_start) <= pd.Timestamp(self.kronos.pretraining_data_cutoff):
+            raise ConfigTypeError("m5b.kronos_post_cutoff_slice_start must be after the Kronos pretraining cutoff")
         if self.trials.worst_case_new != worst_case_new_trials(self):
             raise ConfigTypeError(f"trials.worst_case_new must be {worst_case_new_trials(self)}")
 

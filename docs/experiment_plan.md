@@ -78,3 +78,32 @@ and the tests. Nothing here changes after a result has been seen. Decisions: own
 Validation table for every candidate and the baselines on the same dates (net Sharpe at 0 to 5
 bps, max drawdown, Calmar, turnover, break-even cost), the feature-set ablation including F
 against P, the Kronos result with its contamination flag, and the proposed final ensemble.
+
+## Amendment 1 (owner, 2026-12-06; ADR 0020; plan version 2)
+Decided **after** the phase-1 stop rule fired on set C, seed 1, fold V1: validation net Sharpe
+at 2 bps 2.09, mean gross exposure 0.21. A read-only leakage re-check of that case found no
+look-ahead. Where this section conflicts with the text above, this section applies.
+
+- **Stop rule.** The limit stays at 2 on the validation net Sharpe at 2 bps. It now applies to
+  the median across seeds in each fold and to the median across seeds of the stitched series
+  (the ensemble: its own folds and stitched series). A single seed, or the seed-averaged
+  positions, above 2 is a flag that triggers a leakage re-check, recorded with the results. A
+  failed re-check stops the run. `configs/gate.yaml` is unchanged.
+- **Seeds.** 9 seeds (1 to 9) for every configuration in every phase, the ensemble included.
+  A, B and C are re-run with 9 seeds. Adoption and selection use only the 9-seed results. The
+  earlier 3-seed results are discarded for decisions. Seeds do not count as trials. A
+  configuration keeps its trial number (its identity is fixed by plan version 1).
+- **Reporting.** Every Sharpe comes with the annualised return, the annualised volatility and
+  the mean gross exposure. Models are shown with the mean and the median over seeds and the
+  Sharpe of the seed-averaged positions. Every baseline is shown on V1, V2, V3 and stitched,
+  next to the models on the same folds.
+- **Kronos cutoff.** Read verbatim in arXiv 2508.02739v1. Appendix D: "The pre-training data
+  for Kronos extends up to June 2024." Table 13 lists the Nasdaq and New York stock exchanges
+  with asset types "Stock, ETF" from 2000/1/1. Recorded cutoff: 2024-06-30. US ETFs are
+  included. The model card states no cutoff.
+- **M5b (pre-registered now).** Any candidate that involves Kronos is also reported on the
+  holdout slice after the cutoff alone: from the first session on or after 2024-07-01 to the
+  holdout end.
+- **Trial projection.** The runner prints the projected total for the full plan before each
+  phase, counting directions separately: 40 baselines + 32 M5a = 72, under the cap of 100.
+  It stops if the projection exceeds the cap.

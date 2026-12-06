@@ -138,15 +138,21 @@ def compute_kronos_outputs(
     batch_size: int = 256,
     meta: dict[str, Any] | None = None,
     progress: Any = None,
+    only_index: list[int] | None = None,
 ) -> KronosOutputs:
-    """Embedding and greedy forecast for every (date, asset) with a complete window ending at that date."""
+    """
+    Embedding and greedy forecast for every (date, asset) with a complete window ending at that date
+    (only at the date indices in `only_index` when given; other rows stay NaN).
+    """
     fields = kronos_frame(prices)
     cube = np.stack([fields[k] for k in ("o", "h", "l", "c", "v", "a")], axis=-1)  # dates, assets, 6
     n_dates, n_assets, _ = cube.shape
     stamps = calendar_stamps(prices.dates)
     jobs = [
         (i, j)
-        for i in range(context_days - 1, n_dates)
+        for i in (
+            range(context_days - 1, n_dates) if only_index is None else [k for k in only_index if k >= context_days - 1]
+        )
         for j in range(n_assets)
         if np.isfinite(cube[i - context_days + 1 : i + 1, j]).all()
     ]

@@ -1,8 +1,11 @@
 # Pre-registered M4/M5a experiment plan (owner instructions of 2026-12-06; docs/experiment_plan.md).
 # FROZEN before any training: its content hash is in configs/experiment_plan.sha256 and checked by
 # scripts/protocol_hash.py and the tests. Never edit after a result has been seen.
-version: 1
+# Amendment 1 (ADR 0020, owner, 2026-12-06), decided AFTER the phase-1 stop rule fired on set C
+# seed 1 fold V1 (2.09): seeds, stop rule, reporting, the Kronos cutoff and the M5b slice.
+version: 2
 decided: "2026-12-06"
+amended: "2026-12-06 (ADR 0020)"
 
 # ADR 0018. Expanding training from train_start; validation windows by calendar; an embargo of
 # `embargo_sessions` sessions lies strictly between the last training date and the first
@@ -71,25 +74,29 @@ kronos:
   context_days: 64
   decoding: greedy           # zero-shot one-step forecast without sampling (deterministic)
   clip: 5.0
-  pretraining_data_cutoff: "2024-06 (paper, Appendix D; covers all development data)"
+  # arXiv 2508.02739v1, Appendix D "Forecasting Task Setup": "The pre-training data for Kronos extends up to
+  # June 2024." Appendix H, Table 13: "Nasdaq Stock Exchange | Stock, ETF | ... | 2000/1/1" and "New York Stock
+  # Exchange | Stock, ETF | ... | 2000/1/1". The model card states no cutoff. Month precision only: end of June 2024.
+  pretraining_data_cutoff: "2024-06-30"
+  pretraining_includes_us_etfs: true
 
 phases:
   phase1:
     model: lstm
     setting: m
-    seeds: [1, 2, 3]
+    seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     base_sets: [A, B, C]     # nested adoption A -> B -> C (protocol.features.adoption)
     level_sets: [F, P]       # each on the adopted base; F needs to beat the base and P
   phase2:
     feature_set: adopted     # the set chosen in phase 1 (Kronos uses its own inputs)
-    seeds: [1, 2, 3]
+    seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9]
     candidates:
       lstm: [s, m, l]
       momentum_transformer: [s, m, l]
       cross_sectional_net: [s, m, l]
       kronos_small: [features, zero_shot]
   phase3:
-    seeds: [1, 2, 3, 4, 5]   # protocol.models.ensemble.seeds_per_model
+    seeds: [1, 2, 3, 4, 5, 6, 7, 8, 9]   # ADR 0020: 9 seeds for every configuration (protocol minimum: 5)
     top_k_min: 2
     top_k_max: 3
     third_member_rule: positive_validation_net_sharpe   # the 3rd joins only if its stitched net Sharpe > 0
@@ -101,8 +108,30 @@ selection:
 
 trials:
   cap: 100                        # registry total, baselines included; stop if the plan could exceed it
+  # ADR 0020: a configuration's identity (its trial number) is fixed by the plan version that defined the
+  # configurations; seeds, stop rules and reporting do not change it
+  identity_plan_hash: 792be19f9a6be14331539de253ac68d86f9896348520d2d57338051581dd0f57  # pragma: allowlist secret
   long_flat_counts_separately: true
   worst_case_new: 32              # (5 sets + 10 phase-2 settings + 1 ensemble) x (long/short, long/flat)
 
+# ADR 0020. Net Sharpe at cost_bps. Stop when the median across seeds in any fold, or the median across
+# seeds of the stitched series, exceeds the limit (the ensemble: its own folds and stitched series). A single
+# seed (or the seed-averaged positions) above the limit is a flag: it triggers a leakage re-check, recorded
+# with the results; a failed re-check stops the run.
 stop_rules:
-  max_plausible_net_sharpe: 2.0   # any validation net Sharpe at 2 bps above this: stop, treat as a bug
+  max_plausible_net_sharpe: 2.0
+  applies_to: [per_fold_seed_median, stitched_seed_median]
+  single_seed_above: leakage_recheck
+
+# ADR 0020. Every Sharpe is reported with annualised return, annualised volatility and mean gross exposure;
+# models with the mean and median over seeds and the seed-averaged positions; every baseline on V1, V2, V3
+# and stitched next to the models.
+reporting:
+  seed_statistics: [mean, median, seed_averaged_positions]
+  with_every_sharpe: [ann_return, ann_vol, gross_exposure]
+  baselines_per_fold: true
+
+# Pre-registered for M5b (ADR 0020): any candidate involving Kronos is also reported on the holdout slice
+# after Kronos' pretraining cutoff alone (first trading day on or after slice_start to the holdout end).
+m5b:
+  kronos_post_cutoff_slice_start: "2024-07-01"

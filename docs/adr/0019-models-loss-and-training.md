@@ -41,8 +41,8 @@ the settings below come from the plan and are fixed in advance, at most 3 per mo
 
 ## Kronos pretraining cutoff (checked in M4)
 - The model card states no cutoff.
-- The paper (arXiv 2508.02739, Appendix D) reportedly says its pretraining data extends to June
-  2024, with NYSE and Nasdaq stocks and ETFs from 2000. That is from a summary, not verbatim.
+- The paper (arXiv 2508.02739v1, Appendix D, verbatim; ADR 0020): "The pre-training data for Kronos
+  extends up to June 2024." Table 13: Nasdaq and NYSE, "Stock, ETF", from 2000/1/1. Cutoff 2024-06-30.
 - So every development date, and the first half of 2024, is inside its pretraining period. Its
   validation results cannot be read as out-of-sample. Every Kronos result is labelled
   "possible pretraining contamination", and the ensemble rule in ADR 0016 applies.

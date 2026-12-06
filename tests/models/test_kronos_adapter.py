@@ -84,3 +84,13 @@ def test_cache_round_trip(tmp_path):
     np.testing.assert_array_equal(back.forecast, out.forecast)
     assert "x" in back.meta["repr"]
     assert CONTAMINATION_LABEL == "possible pretraining contamination"
+
+
+def test_only_index_recomputes_single_dates_identically():
+    """ADR 0020 leakage re-check: one date recomputed alone equals the full pass; other rows stay NaN."""
+    p = _prices()
+    full = compute_kronos_outputs(p, StubTokenizer(), StubModel(), context_days=16, clip=5.0, batch_size=50)
+    one = compute_kronos_outputs(p, StubTokenizer(), StubModel(), context_days=16, clip=5.0, only_index=[40, 3])
+    np.testing.assert_array_equal(one.forecast[40], full.forecast[40])
+    np.testing.assert_array_equal(one.embedding[40], full.embedding[40])
+    assert np.isnan(one.forecast[:40]).all() and np.isnan(one.forecast[41:]).all()

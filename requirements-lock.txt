@@ -43,6 +43,7 @@ numpy==2.4.6 ; python_full_version < '3.12'
     #   atu2 (pyproject.toml)
     #   pandas
     #   pandas-stubs
+    #   scipy
 numpy==2.5.5 ; python_full_version >= '3.12'
     # via
     #   atu2 (pyproject.toml)
@@ -88,6 +89,10 @@ pyyaml==6.0.4
 requests==2.34.2
     # via detect-secrets
 ruff==0.17.6
+    # via atu2 (pyproject.toml)
+scipy==1.17.1 ; python_full_version < '3.12'
+    # via atu2 (pyproject.toml)
+scipy==1.18.1 ; python_full_version >= '3.12'
     # via atu2 (pyproject.toml)
 sortedcontainers==2.4.0
     # via hypothesis

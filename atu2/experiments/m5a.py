@@ -10,16 +10,19 @@ stitched (the folds are contiguous) and evaluated with the backtest engine exact
 baselines are: w = z min(15 % / vol, 10) / N_t, 2x gross cap, open-to-open, flat costs 0-5 bps
 plus 50 bps a year short borrow. Long/flat clips the same positions at 0.
 
-Trials: one per (model, setting, feature set, direction), seeds excluded. A configuration is not
-started if its new trials would take the registry above the plan's cap. Stop rules: any
-validation net Sharpe at 2 bps above the plan's limit (per seed and fold, stitched, or the
-ensemble) raises ImplausibleResultError; holdout dates are refused by the guard.
+Trials: one per (model, setting, feature set, direction), seeds excluded; the identity is fixed by
+the plan version that defined the configurations (ADR 0020). A phase does not start if the full
+plan projects above the cap, and a configuration is not started if its new trials would exceed it.
+Stop rules (ADR 0020): the median across seeds of the validation net Sharpe at 2 bps, per fold or
+stitched (the ensemble: its own series), above the limit raises ImplausibleResultError; a single
+seed or the seed-averaged positions above it is a flag that triggers a leakage re-check (a failed
+re-check raises LeakageError). Holdout dates are refused by the guard.
 """
 
 import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -32,7 +35,7 @@ from atu2.backtest.costs import CostModel
 from atu2.backtest.engine import run_backtest, with_flat_cost
 from atu2.core.errors import ATUError, ConfigError
 from atu2.core.hashing import hash_config
-from atu2.core.metrics import TRADING_DAYS_PER_YEAR, sharpe_ratio
+from atu2.core.metrics import TRADING_DAYS_PER_YEAR, annualised_return, annualised_volatility, sharpe_ratio
 from atu2.core.plan import ExperimentPlan, ModelName
 from atu2.core.protocol import Protocol
 from atu2.core.types import PriceFrame, ReturnSeries
@@ -43,7 +46,7 @@ from atu2.datasets.splits import Fold, make_folds
 from atu2.evaluation.cost_sweep import cost_sweep
 from atu2.experiments.registry import Registry
 from atu2.features.builder import build_features
-from atu2.models.kronos import CONTAMINATION_LABEL, KronosOutputs
+from atu2.models.kronos import CONTAMINATION_LABEL, KronosOutputs, compute_kronos_outputs, load_kronos
 from atu2.models.losses import LossWeights
 from atu2.models.registry import build_model
 from atu2.training.checkpoints import save_checkpoint
@@ -59,6 +62,10 @@ class ImplausibleResultError(ATUError):
 
 class TrialCapError(ATUError):
     """Starting a configuration would take the registry above the plan's trial cap."""
+
+
+class LeakageError(ATUError):
+    """A leakage re-check of a flagged candidate found inputs that change when future data is removed."""
 
 
 @dataclass(frozen=True)
@@ -92,6 +99,8 @@ class Context:
     kronos_path: Path | None
     workers: int
     say: Callable[[str], None]
+    kronos_code: Path = Path("data/external/kronos")
+    kronos_weights: Path = Path("data/external/hf")
 
 
 # ----------------------------------------------------------------------------- data
@@ -287,69 +296,175 @@ def _validation_backtest(ctx: Context, w: pd.DataFrame) -> ReturnSeries:
     return run_backtest(w.loc[a:b], fwd.loc[a:b], costs, "open_to_open")
 
 
+def _block(net: pd.Series, gross: pd.Series) -> dict[str, float]:
+    x = net.to_numpy(dtype=float)
+    return {
+        "sharpe": sharpe_ratio(x),
+        "ann_return": annualised_return(x),
+        "ann_vol": annualised_volatility(x),
+        "gross": float(gross.mean()),
+    }
+
+
 def metrics(ctx: Context, rs: ReturnSeries) -> dict[str, Any]:
-    """Cost sweep, Calmar, turnover, break-even and per-fold net Sharpe at the central cost."""
+    """
+    At the central cost: Sharpe at every cost level; annualised return and volatility and mean gross
+    exposure next to the Sharpe, stitched and per fold; drawdown, Calmar, turnover and break-even.
+    """
     sweep = cost_sweep(rs, ctx.cost_levels, ctx.plan.loss.borrow_bps_per_year)
     cols = [str(c) for c in sweep.columns]
     rows = sweep.to_numpy(dtype=float)
     table = {float(b): dict(zip(cols, map(float, rows[i]), strict=True)) for i, b in enumerate(sweep.index)}
     central = table[float(ctx.central_bps)]
     net = with_flat_cost(rs, ctx.central_bps, ctx.plan.loss.borrow_bps_per_year).net
+    gross = rs.weights.abs().sum(axis=1)
     folds = {
-        v.name: sharpe_ratio(net.loc[pd.Timestamp(v.start) : pd.Timestamp(v.end)].to_numpy())
+        v.name: _block(
+            net.loc[pd.Timestamp(v.start) : pd.Timestamp(v.end)], gross.loc[pd.Timestamp(v.start) : pd.Timestamp(v.end)]
+        )
         for v in ctx.plan.folds.validation
     }
     dd = float(central["max_drawdown"])
     return {
         "sharpe": {f"{b:g}": table[float(b)]["sharpe"] for b in ctx.cost_levels},
-        "ann_return": float(central["ann_return"]),
+        **{k: v for k, v in _block(net, gross).items() if k != "sharpe"},
         "max_drawdown": dd,
         "calmar": float(central["ann_return"]) / dd if dd > 0 else float("nan"),
         "turnover": float(central["turnover"]),
         "breakeven_bps": float(central["breakeven_bps"]),
-        "fold_sharpe": folds,
+        "folds": folds,
+        "fold_sharpe": {k: v["sharpe"] for k, v in folds.items()},
         "first": str(rs.net.index[0].date()),
         "last": str(rs.net.index[-1].date()),
     }
 
 
-def _median(values: list[float]) -> float:
-    return float(np.median(values))
+def _aggregate(items: list[Any], fn: Callable[[list[float]], float]) -> Any:
+    """Applies fn across seeds to every number of identically shaped metric dicts."""
+    first = items[0]
+    if isinstance(first, dict):
+        return {k: _aggregate([i[k] for i in items], fn) for k in first}
+    if isinstance(first, (int, float)) and not isinstance(first, bool):
+        return fn([float(i) for i in items])
+    return first
 
 
-def summarise(per_seed: dict[int, dict[str, Any]]) -> dict[str, Any]:
-    """Median over seeds (and min/max spread) of every reported metric."""
-    first = next(iter(per_seed.values()))
-    out: dict[str, Any] = {"seeds": sorted(per_seed)}
-    for k in ("ann_return", "max_drawdown", "calmar", "turnover", "breakeven_bps"):
-        vals = [m[k] for m in per_seed.values()]
-        out[k] = _median(vals)
-    out["sharpe"] = {b: _median([m["sharpe"][b] for m in per_seed.values()]) for b in first["sharpe"]}
-    out["sharpe_spread"] = {
-        b: [min(m["sharpe"][b] for m in per_seed.values()), max(m["sharpe"][b] for m in per_seed.values())]
-        for b in first["sharpe"]
+def summarise(per_seed: dict[int, dict[str, Any]], averaged: dict[str, Any]) -> dict[str, Any]:
+    """
+    Median and mean over seeds of every metric, the metrics of the seed-averaged positions, and the
+    seed range of the central Sharpe. Top-level "sharpe" and "fold_sharpe" are the medians: the
+    pre-registered decision metric.
+    """
+    items = [per_seed[s] for s in sorted(per_seed)]
+    median = _aggregate(items, lambda v: float(np.median(v)))
+    mean = _aggregate(items, lambda v: float(np.mean(v)))
+    return {
+        **median,
+        "seeds": sorted(per_seed),
+        "median": median,
+        "mean": mean,
+        "seed_averaged": averaged,
+        "sharpe_spread": {
+            b: [min(m["sharpe"][b] for m in items), max(m["sharpe"][b] for m in items)] for b in items[0]["sharpe"]
+        },
     }
-    out["fold_sharpe"] = {f: _median([m["fold_sharpe"][f] for m in per_seed.values()]) for f in first["fold_sharpe"]}
-    out["first"], out["last"] = first["first"], first["last"]
-    return out
+
+
+def _above(ctx: Context, m: dict[str, Any]) -> list[str]:
+    """Where a metric dict exceeds the limit: 'stitched' and/or fold names."""
+    limit = ctx.plan.stop_rules.max_plausible_net_sharpe
+    out = ["stitched"] if m["sharpe"][f"{ctx.central_bps:g}"] > limit else []
+    return out + [f for f, v in m["fold_sharpe"].items() if v > limit]
 
 
 def _check_plausible(ctx: Context, key: str, m: dict[str, Any]) -> None:
-    limit = ctx.plan.stop_rules.max_plausible_net_sharpe
-    central = m["sharpe"][f"{ctx.central_bps:g}"]
-    worst = max([central, *m["fold_sharpe"].values()])
-    if worst > limit:
+    """Stop rule (ADR 0020) on a summary's medians (or the ensemble's own series)."""
+    where = _above(ctx, m)
+    if where:
+        limit = ctx.plan.stop_rules.max_plausible_net_sharpe
         raise ImplausibleResultError(
-            f"{key}: validation net Sharpe at {ctx.central_bps:g} bps reaches {worst:.2f} (> {limit:g}); "
+            f"{key}: median validation net Sharpe at {ctx.central_bps:g} bps above {limit:g} in {', '.join(where)}; "
             "stopping as agreed (treated as a bug)"
         )
 
 
+def _truncated(prices: PriceFrame, cut: pd.Timestamp) -> PriceFrame:
+    sl = {f: getattr(prices, f).loc[:cut] for f in ("open", "high", "low", "close", "volume", "adj_close", "tradable")}
+    return PriceFrame(**sl, adjusted=prices.adjusted, data_hash=f"{prices.data_hash}<= {cut.date()}")
+
+
+def leakage_recheck(ctx: Context, cand: Candidate, where: list[str]) -> dict[str, Any]:
+    """
+    Re-check for look-ahead in a flagged candidate's inputs: rebuild them from prices truncated at
+    three dates inside each flagged fold and compare with the full build up to each cut (T-LEAK-1 on
+    the real data), plus the volatility scaling. Kronos inputs are recomputed with the frozen model.
+    """
+    names = (
+        [v.name for v in ctx.plan.folds.validation] if "stitched" in where else [w for w in where if w != "stitched"]
+    )
+    windows_ = {v.name: v for v in ctx.plan.folds.validation}
+    full = raw_inputs(ctx, cand)
+    lev_full, _, _ = market_arrays(ctx)
+    checks = []
+    for name in names:
+        v = windows_[name]
+        dates = ctx.prices.dates
+        span = dates[(dates >= pd.Timestamp(v.start)) & (dates <= pd.Timestamp(v.end))]
+        for q in (0.25, 0.5, 0.75):
+            cut = span[int(q * (len(span) - 1))]
+            n = int(dates.searchsorted(cut)) + 1
+            sub_ctx = replace(ctx, prices=_truncated(ctx.prices, cut))
+            if cand.model == "kronos_small":
+                part = _kronos_inputs_at(sub_ctx, cand, n - 1)
+                same = bool(np.array_equal(np.nan_to_num(part, nan=-9e9), np.nan_to_num(full[n - 1], nan=-9e9)))
+            else:
+                part = raw_inputs(sub_ctx, cand)
+                same = bool(np.array_equal(np.nan_to_num(part, nan=-9e9), np.nan_to_num(full[:n], nan=-9e9)))
+            lev_part, _, _ = market_arrays(sub_ctx)
+            same_lev = bool(np.array_equal(np.nan_to_num(lev_part, nan=-9e9), np.nan_to_num(lev_full[:n], nan=-9e9)))
+            checks.append(
+                {"fold": name, "cut": str(cut.date()), "inputs_identical": same, "vol_scaling_identical": same_lev}
+            )
+    passed = all(c["inputs_identical"] and c["vol_scaling_identical"] for c in checks)
+    return {"passed": passed, "checks": checks}
+
+
+def _kronos_inputs_at(ctx: Context, cand: Candidate, i: int) -> F32:
+    """Kronos inputs at date index i recomputed with the frozen model on (truncated) prices."""
+    tok, model = _kronos_model(ctx)
+    k = ctx.plan.kronos
+    out = compute_kronos_outputs(ctx.prices, tok, model, context_days=k.context_days, clip=k.clip, only_index=[i])
+    mode = ctx.plan.models["kronos_small"][cand.setting].mode
+    if mode == "features":
+        emb: F32 = out.embedding[i].astype(np.float32)
+        return emb
+    daily = (ewm_volatility(ctx.prices, ctx.plan.loss.vol_ewm_span_days) / np.sqrt(TRADING_DAYS_PER_YEAR)).to_numpy()
+    res: F32 = (out.forecast[i] / daily[i]).astype(np.float32)[:, None]
+    return res
+
+
+_KRONOS: dict[str, Any] = {}
+
+
+def _kronos_model(ctx: Context) -> tuple[Any, Any]:
+    if "model" not in _KRONOS:
+        _KRONOS["model"] = load_kronos(
+            ctx.kronos_code, ctx.kronos_weights / "Kronos-Tokenizer-base", ctx.kronos_weights / "Kronos-small"
+        )
+    tok, model = _KRONOS["model"]
+    return tok, model
+
+
 def evaluate_candidate(ctx: Context, cand: Candidate, z_by_seed: dict[int, pd.DataFrame]) -> dict[str, Any]:
-    """Per direction: per-seed metrics (each checked against the stop rule), summary, registry entries."""
-    result: dict[str, Any] = {"candidate": asdict(cand), "key": cand.key}
+    """
+    Per direction: per-seed metrics (each logged), the seed-averaged positions, the summary; a seed
+    above the limit is flagged and re-checked for leakage (a failed re-check stops); the stop rule
+    applies to the per-fold and stitched medians (ADR 0020).
+    """
+    result: dict[str, Any] = {"candidate": asdict(cand), "key": cand.key, "flags": []}
     if cand.model == "kronos_small":
         result["label"] = CONTAMINATION_LABEL
+    recheck: dict[str, Any] | None = None
     for d in DIRECTIONS:
         per_seed = {}
         for s, z in sorted(z_by_seed.items()):
@@ -364,15 +479,36 @@ def evaluate_candidate(ctx: Context, cand: Candidate, z_by_seed: dict[int, pd.Da
                 metrics_={"net_sharpe_central": m["sharpe"][f"{ctx.central_bps:g}"]},
                 details={"fold_sharpe": m["fold_sharpe"]},
             )
-            _check_plausible(ctx, f"{cand.key}/{d}/seed {s}", m)  # after logging: the run still counts
-        result[d] = summarise(per_seed)
+        averaged = metrics(ctx, backtest_positions(ctx, mean_frames([z_by_seed[s] for s in sorted(z_by_seed)]), d))
+        flagged = {str(s): _above(ctx, m) for s, m in per_seed.items() if _above(ctx, m)}
+        if _above(ctx, averaged):
+            flagged["seed_averaged"] = _above(ctx, averaged)
+        if flagged:
+            where = sorted({w for ws in flagged.values() for w in ws})
+            if recheck is None:
+                ctx.say(f"  FLAG {cand.key}/{d}: seeds above the limit {flagged}; leakage re-check ...")
+                recheck = leakage_recheck(ctx, cand, where)
+            result["flags"].append({"direction": d, "where": flagged, "recheck": recheck})
+            ctx.say(
+                f"  leakage re-check {'passed' if recheck['passed'] else 'FAILED'} ({len(recheck['checks'])} checks)"
+            )
+            if not recheck["passed"]:
+                raise LeakageError(f"{cand.key}: leakage re-check failed: {recheck['checks']}")
+        result[d] = summarise(per_seed, averaged)
+        _check_plausible(ctx, f"{cand.key}/{d}", result[d])
     return result
 
 
 def _config_hash(ctx: Context, cand: Candidate | str, direction: str) -> str:
+    """Trial identity (ADR 0020): fixed by the plan version that defined the configurations, not by seeds."""
     ident = asdict(cand) if isinstance(cand, Candidate) else {"ensemble": cand}
     return hash_config(
-        {"plan": ctx.plan_hash, "candidate": ident, "direction": direction, "tickers": list(ctx.prices.tickers)}
+        {
+            "plan": ctx.plan.trials.identity_plan_hash,
+            "candidate": ident,
+            "direction": direction,
+            "tickers": list(ctx.prices.tickers),
+        }
     )
 
 
@@ -394,7 +530,7 @@ def _record(
         seed=seed,
         status=status,
         metrics=metrics_,
-        details={"experiment": "m5a", "key": key, "direction": direction, **details},
+        details={"experiment": "m5a", "key": key, "direction": direction, "plan": ctx.plan_hash, **details},
     )
 
 
@@ -404,6 +540,36 @@ def _check_cap(ctx: Context, cand: Candidate | str) -> None:
     total = len(known) + len(new)
     if total > ctx.plan.trials.cap:
         raise TrialCapError(f"starting {cand} would take the trial count to {total} (> cap {ctx.plan.trials.cap})")
+
+
+def projected_trials(ctx: Context) -> dict[str, int]:
+    """
+    Projected registry total for the full plan, directions counted separately: trials outside M5a
+    (the baselines) plus the plan's worst case (every M5a configuration logged so far is part of it).
+    """
+    entries = ctx.registry.entries()
+    other = {e["config_hash"] for e in entries if e.get("details", {}).get("experiment") != "m5a"}
+    m5a_done = {e["config_hash"] for e in entries if e.get("details", {}).get("experiment") == "m5a"}
+    projected = len(other) + max(ctx.plan.trials.worst_case_new, len(m5a_done))
+    return {
+        "outside_m5a": len(other),
+        "m5a_logged": len(m5a_done),
+        "m5a_planned": ctx.plan.trials.worst_case_new,
+        "projected_total": projected,
+        "cap": ctx.plan.trials.cap,
+    }
+
+
+def check_projection(ctx: Context) -> dict[str, int]:
+    """Prints the projection and refuses to start when it exceeds the cap."""
+    p = projected_trials(ctx)
+    ctx.say(
+        f"projected trials for the full plan (directions separately): {p['outside_m5a']} outside M5a + "
+        f"{p['m5a_planned']} planned M5a = {p['projected_total']} (cap {p['cap']}; M5a logged so far {p['m5a_logged']})"
+    )
+    if p["projected_total"] > p["cap"]:
+        raise TrialCapError(f"the full plan projects {p['projected_total']} trials (> cap {p['cap']})")
+    return p
 
 
 def baseline_table(ctx: Context) -> dict[str, Any]:
@@ -432,6 +598,7 @@ def phase1(ctx: Context) -> dict[str, Any]:
     p1 = ctx.plan.phases.phase1
     folds = folds_for(ctx)
     need = ctx.protocol.features.adoption.min_fold_wins
+    c = f"{ctx.central_bps:g}"
     results: dict[str, Any] = {}
 
     def run(fs: str) -> dict[str, Any]:
@@ -440,11 +607,17 @@ def phase1(ctx: Context) -> dict[str, Any]:
         results[fs] = r
         ls = r["long_short"]
         ctx.say(
-            f"  set {fs}: validation net Sharpe @2 bps {ls['sharpe'][f'{ctx.central_bps:g}']:.2f}, folds "
+            f"  set {fs}: stitched net Sharpe @2 bps median {ls['median']['sharpe'][c]:.2f}, mean "
+            f"{ls['mean']['sharpe'][c]:.2f}, seed-averaged {ls['seed_averaged']['sharpe'][c]:.2f}"
+        )
+        ctx.say(
+            f"  set {fs}: median per fold "
             + ", ".join(f"{k} {v:.2f}" for k, v in ls["fold_sharpe"].items())
+            + f"; gross {ls['gross']:.2f}, ann vol {ls['ann_vol']:.1%}; seeds {len(ls['seeds'])}"
         )
         return r
 
+    baselines = baseline_table(ctx)
     adopted = p1.base_sets[0]
     run(adopted)
     decisions = []
@@ -455,7 +628,11 @@ def phase1(ctx: Context) -> dict[str, Any]:
         if w >= need:
             adopted = fs
     base = adopted
-    _save(ctx, "phase1", {"adopted_base": base, "partial": True, "results": results, "decisions": decisions})
+    _save(
+        ctx,
+        "phase1",
+        {"adopted_base": base, "partial": True, "results": results, "decisions": decisions, "baselines": baselines},
+    )
     for fs in p1.level_sets:
         run(fs)
     f_set, p_set = p1.level_sets
@@ -478,6 +655,7 @@ def phase1(ctx: Context) -> dict[str, Any]:
         "results": results,
         "decisions": decisions,
         "folds": _fold_info(folds),
+        "baselines": baselines,
     }
     _save(ctx, "phase1", out)
     return out
@@ -511,16 +689,26 @@ def phase2(ctx: Context) -> dict[str, Any]:
     c = f"{ctx.central_bps:g}"
     results: dict[str, Any] = {}
     best: dict[str, str] = {}
+    baselines = baseline_table(ctx)
     for model, settings in p2.candidates.items():
         for st in settings:
             cand = Candidate(model, st, "kronos" if model == "kronos_small" else adopted)
             r = evaluate_candidate(ctx, cand, train_candidate(ctx, cand, p2.seeds, folds))
             results[cand.key] = r
-            ctx.say(f"  {cand.key}: validation net Sharpe @2 bps {r['long_short']['sharpe'][c]:.2f}")
+            ls = r["long_short"]
+            ctx.say(
+                f"  {cand.key}: stitched net Sharpe @2 bps median {ls['median']['sharpe'][c]:.2f}, mean "
+                f"{ls['mean']['sharpe'][c]:.2f}, seed-averaged {ls['seed_averaged']['sharpe'][c]:.2f}; folds "
+                + ", ".join(f"{k} {v:.2f}" for k, v in ls["fold_sharpe"].items())
+            )
         keys = [k for k in results if results[k]["candidate"]["model"] == model]
         best[model] = max(keys, key=lambda k: results[k]["long_short"]["sharpe"][c])
-        _save(ctx, "phase2", {"adopted": adopted, "results": results, "best_setting": best, "partial": True})
-    out = {"adopted": adopted, "results": results, "best_setting": best}
+        _save(
+            ctx,
+            "phase2",
+            {"adopted": adopted, "results": results, "best_setting": best, "partial": True, "baselines": baselines},
+        )
+    out = {"adopted": adopted, "results": results, "best_setting": best, "baselines": baselines}
     _save(ctx, "phase2", out)
     return out
 
@@ -569,7 +757,7 @@ def mean_frames(frames: Sequence[pd.DataFrame]) -> pd.DataFrame:
 
 
 def phase3(ctx: Context) -> dict[str, Any]:
-    """Ensemble: members averaged over seeds 1-5, then equal weight across members."""
+    """Ensemble: each member averaged over the phase-3 seeds, then equal weight across members."""
     p3 = ctx.plan.phases.phase3
     p2 = _load(ctx, "phase2")
     members, reasons = choose_members(ctx, p2)
@@ -606,40 +794,111 @@ def phase3(ctx: Context) -> dict[str, Any]:
 
 
 # ----------------------------------------------------------------------------- report
-def _row(name: str, m: dict[str, Any], levels: Sequence[str], spread: bool = False) -> str:
-    cells = [f"{m['sharpe'][b]:.2f}" for b in levels]
-    if spread and "sharpe_spread" in m:
-        lo, hi = m["sharpe_spread"]["2"]
-        cells[levels.index("2")] += f" [{lo:.2f}, {hi:.2f}]"
-    folds = " / ".join(f"{v:.2f}" for v in m["fold_sharpe"].values())
-    return (
-        f"| {name} | " + " | ".join(cells) + f" | {folds} | {m['max_drawdown']:.1%} | {m['calmar']:.2f} | "
-        f"{m['turnover']:.3f} | {m['breakeven_bps']:.1f} |"
+def _cell(b: dict[str, float]) -> str:
+    """Sharpe with annualised return, annualised volatility and mean gross exposure (ADR 0020)."""
+    return f"{b['sharpe']:.2f} ({b['ann_return']:+.1%} / {b['ann_vol']:.1%} / {b['gross']:.2f})"
+
+
+def _stitched(m: dict[str, Any], c: str) -> dict[str, float]:
+    return {"sharpe": m["sharpe"][c], "ann_return": m["ann_return"], "ann_vol": m["ann_vol"], "gross": m["gross"]}
+
+
+def _summary_rows(name: str, m: dict[str, Any], levels: Sequence[str], c: str) -> list[str]:
+    """One row per statistic: the seed median, mean and the seed-averaged positions (or the series itself)."""
+    stats = (
+        [("median", m["median"]), ("mean", m["mean"]), ("seed-avg", m["seed_averaged"])] if "median" in m else [("", m)]
     )
+    rows = []
+    for label, x in stats:
+        cells = [f"{x['sharpe'][b]:.2f}" for b in levels]
+        rows.append(
+            f"| {name} | {label} | "
+            + " | ".join(cells)
+            + f" | {x['ann_return']:+.1%} | {x['ann_vol']:.1%} | {x['gross']:.2f} | {x['max_drawdown']:.1%} | "
+            f"{x['calmar']:.2f} | {x['turnover']:.3f} | {x['breakeven_bps']:.1f} |"
+        )
+    if "sharpe_spread" in m:
+        lo, hi = m["sharpe_spread"][c]
+        rows[0] = rows[0].replace(f"| {name} | median |", f"| {name} | median [{lo:.2f}, {hi:.2f}] |", 1)
+    return rows
+
+
+def _summary_table(levels: Sequence[str]) -> list[str]:
+    head = (
+        "| configuration | statistic | "
+        + " | ".join(f"Sharpe {b} bps" for b in levels)
+        + " | ann return | ann vol | gross | max DD | Calmar | turnover/day | break-even bps |"
+    )
+    return [head, "|" + "---|" * (len(levels) + 9)]
+
+
+def _fold_rows(name: str, m: dict[str, Any], c: str, folds: Sequence[str]) -> list[str]:
+    """Per fold and stitched at the central cost: Sharpe (ann return / ann vol / gross)."""
+    stats = (
+        [("median", m["median"]), ("mean", m["mean"]), ("seed-avg", m["seed_averaged"])] if "median" in m else [("", m)]
+    )
+    return [
+        f"| {name} | {label} | " + " | ".join(_cell(x["folds"][f]) for f in folds) + f" | {_cell(_stitched(x, c))} |"
+        for label, x in stats
+    ]
+
+
+def _fold_table(folds: Sequence[str]) -> list[str]:
+    return [
+        "| configuration | statistic | " + " | ".join(folds) + " | stitched |",
+        "|" + "---|" * (len(folds) + 3),
+    ]
+
+
+def _baseline_section(base: dict[str, Any], levels: Sequence[str], c: str, folds: Sequence[str]) -> list[str]:
+    md = ["", "### Baselines on the same validation dates and costs", *_summary_table(levels)]
+    for k, m in base.items():
+        md += _summary_rows(k, m, levels, c)
+    md += ["", f"### Baselines per fold, net at {c} bps: Sharpe (ann return / ann vol / gross)", *_fold_table(folds)]
+    for k, m in base.items():
+        md += _fold_rows(k, m, c, folds)
+    return md
+
+
+def _flag_lines(results: dict[str, Any]) -> list[str]:
+    out = []
+    for k, r in results.items():
+        for f in r.get("flags", []):
+            rc = f["recheck"]
+            out.append(
+                f"- {k}/{f['direction']}: above the limit {f['where']}; leakage re-check "
+                f"{'passed' if rc['passed'] else 'FAILED'} ({len(rc['checks'])} checks)"
+            )
+    return out
 
 
 def render_report(ctx: Context) -> str:
-    """Markdown summary of the phases run so far (validation folds only)."""
+    """Markdown summary of the phases run so far (validation folds only; ADR 0020 reporting)."""
     levels = [f"{b:g}" for b in ctx.cost_levels]
-    head = (
-        "| configuration | "
-        + " | ".join(f"{b} bps" for b in levels)
-        + " | V1 / V2 / V3 @2 | max DD | Calmar | turnover/day | break-even bps |"
-    )
-    sep = "|" + "---|" * (len(levels) + 6)
+    c = f"{ctx.central_bps:g}"
+    folds = [v.name for v in ctx.plan.folds.validation]
     md = [
         "# M5a validation report (development data only; the holdout is closed)",
         "",
-        f"Plan hash `{ctx.plan_hash[:16]}`; validation 2020-01-02 to 2023-11-30 (stitched folds V1-V3); "
-        f"net of flat one-way costs plus {ctx.plan.loss.borrow_bps_per_year:g} bps/yr short borrow; "
-        "2x gross cap; open-to-open. Models: median over seeds, [min, max] at 2 bps.",
+        f"Plan hash `{ctx.plan_hash[:16]}`; validation {ctx.plan.folds.validation[0].start} to 2023-11-30 "
+        f"(stitched folds {', '.join(folds)}); net of flat one-way costs plus "
+        f"{ctx.plan.loss.borrow_bps_per_year:g} bps/yr short borrow; {ctx.plan.loss.max_gross_exposure:g}x gross cap; "
+        "open-to-open. Models: median over seeds [min, max at "
+        f"{c} bps], mean over seeds, and the seed-averaged positions. Every Sharpe comes with annualised "
+        "return, annualised volatility and mean gross exposure. Decisions use the seed medians.",
     ]
     out = ctx.out
+    base: dict[str, Any] | None = None
     if (out / "phase1.json").exists():
         p1 = _load(ctx, "phase1")
-        md += ["", "## Phase 1: feature sets (LSTM m, long/short)", head, sep]
-        md += [_row(f"set {k}", r["long_short"], levels, True) for k, r in p1["results"].items()]
-        md += ["", "Adoption (2 of 3 folds; ties to the simpler set):"]
+        base = p1.get("baselines", base)
+        md += ["", "## Phase 1: feature sets (LSTM m, long/short)", *_summary_table(levels)]
+        for k, r in p1["results"].items():
+            md += _summary_rows(f"set {k}", r["long_short"], levels, c)
+        md += ["", f"Per fold, net at {c} bps: Sharpe (ann return / ann vol / gross)", *_fold_table(folds)]
+        for k, r in p1["results"].items():
+            md += _fold_rows(f"set {k}", r["long_short"], c, folds)
+        md += ["", "Adoption (2 of 3 folds on the seed medians; ties to the simpler set):"]
         for d in p1["decisions"]:
             extra = f", vs P {d['vs_placebo_fold_wins']}/3" if "vs_placebo_fold_wins" in d else ""
             md.append(
@@ -647,21 +906,32 @@ def render_report(ctx: Context) -> str:
                 f"{'adopted' if d['adopted'] else 'not adopted'}"
             )
         md.append(f"- adopted set: **{p1.get('adopted', p1['adopted_base'])}**")
+        md += _flag_lines(p1["results"])
     if (out / "phase2.json").exists():
         p2 = _load(ctx, "phase2")
+        base = p2.get("baselines", base)
         for d in DIRECTIONS:
-            md += ["", f"## Phase 2: models ({d})", head, sep]
+            md += ["", f"## Phase 2: models ({d})", *_summary_table(levels)]
             for k, r in p2["results"].items():
                 label = f" ({r['label']})" if "label" in r else ""
-                md.append(_row(k + label, r[d], levels, True))
+                md += _summary_rows(k + label, r[d], levels, c)
+            md += ["", f"Per fold, net at {c} bps: Sharpe (ann return / ann vol / gross)", *_fold_table(folds)]
+            for k, r in p2["results"].items():
+                md += _fold_rows(k, r[d], c, folds)
         md += ["", "Best setting per model: " + ", ".join(f"{m}: {k}" for m, k in p2["best_setting"].items())]
+        md += _flag_lines(p2["results"])
     if (out / "phase3.json").exists():
         p3 = _load(ctx, "phase3")
+        base = p3.get("baselines", base)
         md += ["", "## Phase 3: proposed ensemble", f"Members: {', '.join(p3['members'])}"]
         md += [f"- {r}" for r in p3["reasons"]]
-        md += ["", head, sep]
-        md += [_row(f"ensemble ({d})", p3[d], levels) for d in DIRECTIONS]
-        md += ["", "## Baselines on the same validation dates", head, sep]
-        md += [_row(k, m, levels) for k, m in p3["baselines"].items()]
+        md += ["", *_summary_table(levels)]
+        for d in DIRECTIONS:
+            md += _summary_rows(f"ensemble ({d})", p3[d], levels, c)
+        md += ["", *_fold_table(folds)]
+        for d in DIRECTIONS:
+            md += _fold_rows(f"ensemble ({d})", p3[d], c, folds)
         md += ["", f"Trials in registry: {p3['trial_count']} (cap {ctx.plan.trials.cap})."]
+    if base is not None:
+        md += _baseline_section(base, levels, c, folds)
     return "\n".join(md) + "\n"
