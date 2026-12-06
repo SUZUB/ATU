@@ -133,7 +133,10 @@ def test_t_e2e_three_phases_on_a_synthetic_market(tmp_path, capsys):
     ]
     for phase in ("1", "2", "3"):
         assert main(["train", "--phase", phase, *common]) == 0, capsys.readouterr().out
+    assert main(["train", "--phase", "0", *common]) == 0
     out = tmp_path / "runs" / "m5a"
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "Phase 1" in report and "proposed ensemble" in report and "tsmom/long_short" in report
     p1 = json.loads((out / "phase1.json").read_text(encoding="utf-8"))
     assert p1["adopted_base"] in ("A", "B", "C") and set(p1["results"]) == {"A", "B", "C", "F", "P"}
     assert p1["decisions"][-1]["challenger"] == "F" and "vs_placebo_fold_wins" in p1["decisions"][-1]

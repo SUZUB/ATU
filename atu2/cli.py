@@ -644,6 +644,11 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
         f"phase {args.phase}: {len(prices.tickers)} assets, development data to {prices.dates[-1].date()}; "
         f"trials in registry before: {ctx.registry.trial_count()} (cap {plan.trials.cap})"
     )
+    if args.phase == 0:
+        report = m5a.render_report(ctx)
+        (ctx.out / "report.md").write_text(report, encoding="utf-8")
+        _out(report)
+        return 0
     phase = {1: m5a.phase1, 2: m5a.phase2, 3: m5a.phase3}[args.phase]
     try:
         phase(ctx)
@@ -723,7 +728,9 @@ def _add_model_commands(sub: Any) -> None:
     p = sub.add_parser("train", help="run one pre-registered M5a phase on the validation folds")
     _common(p)
     _dev_args(p)
-    p.add_argument("--phase", type=int, choices=[1, 2, 3], required=True)
+    p.add_argument(
+        "--phase", type=int, choices=[0, 1, 2, 3], required=True, help="1-3 run a phase; 0 writes the report"
+    )
     p.add_argument("--kronos-cache", default=DEFAULT_KRONOS_CACHE, help="output of `atu2 kronos-cache`")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
     p.set_defaults(func=cmd_train)

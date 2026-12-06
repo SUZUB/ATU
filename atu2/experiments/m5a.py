@@ -603,3 +603,65 @@ def phase3(ctx: Context) -> dict[str, Any]:
     result["trial_count"] = ctx.registry.trial_count()
     _save(ctx, "phase3", result)
     return result
+
+
+# ----------------------------------------------------------------------------- report
+def _row(name: str, m: dict[str, Any], levels: Sequence[str], spread: bool = False) -> str:
+    cells = [f"{m['sharpe'][b]:.2f}" for b in levels]
+    if spread and "sharpe_spread" in m:
+        lo, hi = m["sharpe_spread"]["2"]
+        cells[levels.index("2")] += f" [{lo:.2f}, {hi:.2f}]"
+    folds = " / ".join(f"{v:.2f}" for v in m["fold_sharpe"].values())
+    return (
+        f"| {name} | " + " | ".join(cells) + f" | {folds} | {m['max_drawdown']:.1%} | {m['calmar']:.2f} | "
+        f"{m['turnover']:.3f} | {m['breakeven_bps']:.1f} |"
+    )
+
+
+def render_report(ctx: Context) -> str:
+    """Markdown summary of the phases run so far (validation folds only)."""
+    levels = [f"{b:g}" for b in ctx.cost_levels]
+    head = (
+        "| configuration | "
+        + " | ".join(f"{b} bps" for b in levels)
+        + " | V1 / V2 / V3 @2 | max DD | Calmar | turnover/day | break-even bps |"
+    )
+    sep = "|" + "---|" * (len(levels) + 6)
+    md = [
+        "# M5a validation report (development data only; the holdout is closed)",
+        "",
+        f"Plan hash `{ctx.plan_hash[:16]}`; validation 2020-01-02 to 2023-11-30 (stitched folds V1-V3); "
+        f"net of flat one-way costs plus {ctx.plan.loss.borrow_bps_per_year:g} bps/yr short borrow; "
+        "2x gross cap; open-to-open. Models: median over seeds, [min, max] at 2 bps.",
+    ]
+    out = ctx.out
+    if (out / "phase1.json").exists():
+        p1 = _load(ctx, "phase1")
+        md += ["", "## Phase 1: feature sets (LSTM m, long/short)", head, sep]
+        md += [_row(f"set {k}", r["long_short"], levels, True) for k, r in p1["results"].items()]
+        md += ["", "Adoption (2 of 3 folds; ties to the simpler set):"]
+        for d in p1["decisions"]:
+            extra = f", vs P {d['vs_placebo_fold_wins']}/3" if "vs_placebo_fold_wins" in d else ""
+            md.append(
+                f"- {d['challenger']} vs {d['incumbent']}: wins {d['fold_wins']}/3{extra} -> "
+                f"{'adopted' if d['adopted'] else 'not adopted'}"
+            )
+        md.append(f"- adopted set: **{p1.get('adopted', p1['adopted_base'])}**")
+    if (out / "phase2.json").exists():
+        p2 = _load(ctx, "phase2")
+        for d in DIRECTIONS:
+            md += ["", f"## Phase 2: models ({d})", head, sep]
+            for k, r in p2["results"].items():
+                label = f" ({r['label']})" if "label" in r else ""
+                md.append(_row(k + label, r[d], levels, True))
+        md += ["", "Best setting per model: " + ", ".join(f"{m}: {k}" for m, k in p2["best_setting"].items())]
+    if (out / "phase3.json").exists():
+        p3 = _load(ctx, "phase3")
+        md += ["", "## Phase 3: proposed ensemble", f"Members: {', '.join(p3['members'])}"]
+        md += [f"- {r}" for r in p3["reasons"]]
+        md += ["", head, sep]
+        md += [_row(f"ensemble ({d})", p3[d], levels) for d in DIRECTIONS]
+        md += ["", "## Baselines on the same validation dates", head, sep]
+        md += [_row(k, m, levels) for k, m in p3["baselines"].items()]
+        md += ["", f"Trials in registry: {p3['trial_count']} (cap {ctx.plan.trials.cap})."]
+    return "\n".join(md) + "\n"
