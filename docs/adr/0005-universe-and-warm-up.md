@@ -12,5 +12,13 @@ A universe picked after seeing performance is selection bias (R10).
 - An asset becomes tradable only after 252 trading days of history; the warm-up rows are
   dropped explicitly, never filled with zeros.
 
+## Confirmation (owner, 2026-12-06)
+- `configs/universe.yaml` status is **confirmed**, with 37 tickers. The rule, as of
+  2026-11-26, excluded three funds on median dollar volume: FXE ($9.9M), FXY ($9.7M) and
+  FXB ($1.5M). UUP is therefore the only currency fund.
+- The file is frozen: its content hash is in `configs/universe.sha256`, and
+  `scripts/protocol_hash.py` and the tests check it. `atu2 backtest` trades the confirmed
+  list by default.
+
 ## Consequences
 - Changing the universe after the holdout is opened is not allowed (change control).

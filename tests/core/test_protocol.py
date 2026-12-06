@@ -72,4 +72,4 @@ def test_hash_script_confirms_the_record():
     out = subprocess.run(
         [sys.executable, str(REPO / "scripts" / "protocol_hash.py")], capture_output=True, text=True, check=False
     )
-    assert out.returncode == 0 and "matches the recorded hash" in out.stdout
+    assert out.returncode == 0 and out.stdout.count("matches the recorded hash") == 2  # protocol + universe

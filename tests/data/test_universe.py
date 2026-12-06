@@ -5,7 +5,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from atu2.core.errors import ConfigTypeError, ContractError, UnknownConfigKeyError
+from atu2.core.errors import ConfigTypeError, ContractError, HashMismatchError, UnknownConfigKeyError
 from atu2.core.types import PriceFrame
 from atu2.data.settings import load_data_config, load_universe
 from atu2.data.universe import apply_rule, build_price_frame, missing_asset_classes
@@ -16,14 +16,35 @@ UNIVERSE = REPO / "configs" / "universe.yaml"
 
 
 def test_repository_configs_load():
-    u = load_universe(UNIVERSE)
-    assert u.status == "proposed" and len(u.candidates) == 40
-    assert len(set(u.tickers)) == 40
+    # owner decisions of 2026-12-06: universe confirmed (37) and frozen; USO and SLV moves approved
+    u = load_universe(UNIVERSE, REPO / "configs" / "universe.sha256")
+    assert u.status == "confirmed" and u.confirmed_on == "2026-12-06" and len(u.candidates) == 40
+    assert len(set(u.tickers)) == 40 and len(u.confirmed) == 37
+    assert not {"FXE", "FXY", "FXB"} & set(u.confirmed)
+    assert [c.ticker for c in u.candidates if c.asset_class == "currency" and c.ticker in u.confirmed] == ["UUP"]
     assert {c.asset_class for c in u.candidates} == set(u.rule.required_asset_classes)
     assert u.rule.warm_up_days == 252 and u.rule.min_history_years == 12.0
     cfg = load_data_config(REPO / "configs" / "data.yaml")
     assert cfg.raw_dir == Path("data") / "raw" / "sip"
-    assert cfg.validation.approved_moves == ()
+    assert {(m.ticker, m.date) for m in cfg.validation.approved_moves} == {("USO", "2020-03-09"), ("SLV", "2026-01-30")}
+    assert all(m.reason.strip() for m in cfg.validation.approved_moves)
+
+
+def test_confirmed_universe_is_frozen_and_consistent(tmp_path):
+    text = UNIVERSE.read_text(encoding="utf-8")
+    edited = tmp_path / "u.yaml"
+    edited.write_text(text.replace("SHY, IEI", "SHY, FXE, IEI"), encoding="utf-8")
+    with pytest.raises(HashMismatchError):
+        load_universe(edited, REPO / "configs" / "universe.sha256")
+    for bad in (
+        text.replace("SHY, IEI", "SHY, ZZZ, IEI"),  # unknown ticker
+        text.replace("SHY, IEI", "SHY, SHY, IEI"),  # duplicate
+        text.replace('confirmed_on: "2026-12-06"', ""),  # no date
+        text.replace("status: confirmed", "status: proposed"),  # list without confirmation
+    ):
+        edited.write_text(bad, encoding="utf-8")
+        with pytest.raises(ConfigTypeError):
+            load_universe(edited)
 
 
 def _universe_yaml(tmp_path, body: str) -> Path:

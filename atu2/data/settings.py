@@ -6,8 +6,9 @@ from typing import Literal
 
 import pandas as pd
 
-from atu2.core.config import load_config
-from atu2.core.errors import ConfigTypeError
+from atu2.core.config import load_config, read_yaml
+from atu2.core.errors import ConfigTypeError, HashMismatchError
+from atu2.core.hashing import hash_config
 
 AssetClass = Literal[
     "us_equity",
@@ -182,9 +183,20 @@ class UniverseConfig:
     status: Literal["proposed", "confirmed"]
     rule: UniverseRule
     candidates: tuple[Candidate, ...]
+    confirmed_on: str | None = None
+    confirmed: tuple[str, ...] = ()
 
     def validate(self) -> None:
-        """Tickers are unique and every required class has a candidate."""
+        """Tickers are unique, every required class has a candidate, a confirmed list is consistent."""
+        if self.status == "confirmed":
+            if not self.confirmed or self.confirmed_on is None:
+                raise ConfigTypeError("universe: status confirmed needs confirmed_on and a confirmed ticker list")
+            unknown = sorted(set(self.confirmed) - {c.ticker for c in self.candidates})
+            if unknown or len(set(self.confirmed)) != len(self.confirmed):
+                raise ConfigTypeError(f"universe: confirmed list has unknown or duplicate tickers {unknown}")
+            _check_date(self.confirmed_on, "universe.confirmed_on")
+        elif self.confirmed:
+            raise ConfigTypeError("universe: a confirmed list needs status confirmed")
         tickers = [c.ticker for c in self.candidates]
         dupes = sorted({t for t in tickers if tickers.count(t) > 1})
         if dupes:
@@ -204,6 +216,16 @@ def load_data_config(path: str | Path) -> DataConfig:
     return load_config(path, DataConfig)
 
 
-def load_universe(path: str | Path) -> UniverseConfig:
-    """Loads and validates configs/universe.yaml."""
+def universe_hash(path: str | Path) -> str:
+    """Hash of the universe file's parsed content (independent of formatting)."""
+    return hash_config(read_yaml(path))
+
+
+def load_universe(path: str | Path, recorded_hash_path: str | Path | None = None) -> UniverseConfig:
+    """Loads and validates configs/universe.yaml; with `recorded_hash_path`, refuses an edited file."""
+    if recorded_hash_path is not None:
+        expected = Path(recorded_hash_path).read_text(encoding="utf-8").split()[0]
+        actual = universe_hash(path)
+        if actual != expected:
+            raise HashMismatchError(f"{path}: content hash {actual} != recorded {expected}")
     return load_config(path, UniverseConfig)

@@ -1,10 +1,16 @@
-# ATU 2 universe (FR-03, ADR 0005). STATUS: proposed - awaiting confirmation before any backtest.
+# ATU 2 universe (FR-03, ADR 0005). STATUS: confirmed by the owner on 2026-12-06 (37 tickers;
+# FXE, FXY, FXB excluded by the dollar-volume rule; UUP is the only currency fund).
+# FROZEN: content hash in configs/universe.sha256 (python scripts/protocol_hash.py checks it).
 # The rule and the candidate list are fixed here BEFORE any backtest runs (risk R10).
 # After the holdout is opened, changing this file is not allowed (change control).
 #
 # Inception dates are the funds' launch dates as known when this list was written; they are
 # not verified yet. `atu2 data universe-check` re-checks them against the downloaded data.
-status: proposed
+status: confirmed
+confirmed_on: "2026-12-06"
+# The traded universe: the candidates the rule kept (atu2 data universe-check, as of 2026-11-26).
+confirmed: [SPY, QQQ, IWM, DIA, XLB, XLE, XLF, XLI, XLK, XLP, XLU, XLV, XLY, EFA, EEM, EWJ, EWZ, FXI, VGK,
+            SHY, IEI, IEF, TLT, TIP, AGG, LQD, HYG, EMB, GLD, SLV, USO, DBC, UNG, DBA, VNQ, IYR, UUP]
 
 rule:
   # Applied as of this fixed date (never "today"), so the list cannot drift.

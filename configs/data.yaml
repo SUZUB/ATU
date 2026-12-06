@@ -27,8 +27,15 @@ validation:
   max_zero_volume_run: 2
   # More consecutive missing NYSE trading days than this fail (1 day may be forward-filled).
   max_consecutive_missing_days: 1
-  # Human decisions on flagged moves: {ticker, date, reason}. Empty until a real run flags one.
-  approved_moves: []
+  # Human decisions on flagged moves: {ticker, date, reason}. Approved by the owner on 2026-12-06
+  # after the raw vs adjusted check (no adjustment-factor change on either date).
+  approved_moves:
+    - ticker: USO
+      date: "2020-03-09"
+      reason: "-25.3% adjusted close-to-close (8.73 -> 6.52 raw); volume 155.5M, about 2x the prior day; adjustment factor constant at x8 (1:8 reverse split is 2020-04-29)"
+    - ticker: SLV
+      date: "2026-01-30"
+      reason: "-28.5% adjusted close-to-close (105.57 -> 75.44); volume 510.7M, about 2x the prior day; adjustment factor 1.0 throughout (holdout date: used only after unlock)"
 
 cross_check:
   # Second free source (Stooq daily CSV) compared on daily returns, not price levels, so a

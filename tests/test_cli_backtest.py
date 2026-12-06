@@ -10,6 +10,7 @@ import yaml
 from atu2 import cli
 from atu2.core.credentials import CREDENTIAL_ENV_VARS
 from atu2.data.cache import BarCache
+from atu2.data.settings import universe_hash
 from atu2.data.spreads import AlpacaQuoteClient
 from tests.data.fakes import CREDS, make_bars
 from tests.synthetic.frames import write_cache
@@ -119,7 +120,30 @@ def test_backtest_refuses_without_tickers_and_stops_on_bad_data(tmp_path, small_
     code, out = run(
         capsys, "backtest", "--config", small_config, "--data-dir", tmp_path / "cache", "--runs-dir", tmp_path / "r"
     )
-    assert code == 2 and "--tickers" in out
+    # default: the confirmed universe (37 tickers), which this empty cache does not hold
+    assert code == 1 and "no cached development data" in out
+    proposed = tmp_path / "universe.yaml"
+    data = yaml.safe_load((REPO / "configs" / "universe.yaml").read_text(encoding="utf-8"))
+    data["status"] = "proposed"
+    del data["confirmed"], data["confirmed_on"]
+    proposed.write_text(yaml.safe_dump(data), encoding="utf-8")
+    record = tmp_path / "universe.sha256"
+    record.write_text(universe_hash(proposed), encoding="utf-8")
+    code, out = run(
+        capsys,
+        "backtest",
+        "--config",
+        small_config,
+        "--data-dir",
+        tmp_path / "cache",
+        "--universe",
+        proposed,
+        "--universe-record",
+        record,
+        "--runs-dir",
+        tmp_path / "r",
+    )
+    assert code == 2 and "not confirmed" in out
     bars = make_bars("2019-01-02", 600, seed=1)
     bars.iloc[300:, bars.columns.get_loc("adj_close")] *= 0.5
     cache.write("AAA", bars, "sip")
