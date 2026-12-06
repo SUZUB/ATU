@@ -49,7 +49,8 @@ from atu2.features.builder import build_features
 from atu2.models.kronos import CONTAMINATION_LABEL, KronosOutputs, compute_kronos_outputs, load_kronos
 from atu2.models.losses import LossWeights
 from atu2.models.registry import build_model
-from atu2.training.checkpoints import save_checkpoint
+from atu2.training.checkpoints import load_checkpoint, save_checkpoint
+from atu2.training.seeds import seed_everything
 from atu2.training.trainer import TrainData, predict, train
 
 DIRECTIONS = ("long_short", "long_flat")
@@ -173,8 +174,36 @@ class Job:
     checkpoint: Path
 
 
+def _resume(job: Job, data: TrainData, val: npt.NDArray[np.int64], n_features: int) -> dict[str, Any] | None:
+    """
+    Validation positions from the job's saved best weights, or None if there is no usable
+    checkpoint. Training is deterministic (T-DET-1), so this equals training the job again.
+    """
+    if not job.checkpoint.exists():
+        return None
+    setting = job.plan.models[job.cand.model][job.cand.setting]
+    model = build_model(job.cand.model, setting, n_features, job.plan.training.window_days)
+    try:
+        meta = load_checkpoint(job.checkpoint, model)
+    except (RuntimeError, OSError, KeyError, EOFError):
+        return None  # unreadable: train again
+    seed_everything(job.seed, job.plan.training.torch_threads)
+    return {
+        "fold": job.fold.name,
+        "seed": job.seed,
+        "positions": predict(model, data, val),
+        "best_epoch": meta["best_epoch"],
+        "es_sharpe": meta["es_sharpe"],
+        "epochs": meta.get("epochs"),
+        "resumed_from_checkpoint": True,
+    }
+
+
 def run_job(job: Job) -> dict[str, Any]:
-    """Trains one job and returns its validation positions and training summary."""
+    """
+    Trains one job (or resumes it from its checkpoint) and returns its validation positions and
+    training summary.
+    """
     dates = job.dates
     fit = dates.get_indexer(job.fold.fit).astype(np.int64)
     es = dates.get_indexer(job.fold.early_stop).astype(np.int64)
@@ -190,6 +219,9 @@ def run_job(job: Job) -> dict[str, Any]:
     setting = job.plan.models[job.cand.model][job.cand.setting]
     window = job.plan.training.window_days
     n_features = job.raw.shape[2]
+    resumed = _resume(job, data, val, n_features)
+    if resumed is not None:
+        return resumed
     result = train(
         lambda: build_model(job.cand.model, setting, n_features, window),
         data,
@@ -199,7 +231,11 @@ def run_job(job: Job) -> dict[str, Any]:
         lw=lw,
         seed=job.seed,
     )
-    save_checkpoint(job.checkpoint, result.model, {"best_epoch": result.best_epoch, "es_sharpe": result.best_es_sharpe})
+    save_checkpoint(
+        job.checkpoint,
+        result.model,
+        {"best_epoch": result.best_epoch, "es_sharpe": result.best_es_sharpe, "epochs": len(result.history)},
+    )
     z = predict(result.model, data, val)
     return {
         "fold": job.fold.name,

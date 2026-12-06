@@ -275,3 +275,30 @@ def test_leakage_recheck_catches_look_ahead_inputs(tmp_path, capsys, monkeypatch
     assert main(["train", "--phase", "1", *_cli_args(tmp_path, plan, record, "runs")]) == 3
     out = capsys.readouterr().out
     assert "leakage re-check FAILED" in out and "STOP:" in out
+
+
+def test_interrupted_configuration_resumes_from_checkpoints_without_training(tmp_path, capsys, monkeypatch):
+    """A pause mid-configuration: finished jobs are rebuilt from their checkpoints, bitwise, untrained."""
+    _cached_market(tmp_path)
+    plan, record = _tiny_plan(tmp_path, cap=100, seeds=(1, 2))
+    args = _cli_args(tmp_path, plan, record, "runs")
+    assert main(["train", "--phase", "1", *args]) == 0
+    seed_dir = tmp_path / "runs" / "m5a" / "candidates" / "lstm-m-A" / "seed_2"
+    before = pd.read_parquet(seed_dir / "positions.parquet")
+    trials = (tmp_path / "runs" / "registry.jsonl").read_text(encoding="utf-8")
+    # simulate the pause: the seed's positions were never written, only its fold checkpoints
+    (seed_dir / "positions.parquet").unlink()
+    (seed_dir / "training.json").unlink()
+    assert sorted(p.name for p in seed_dir.iterdir()) == ["V1.pt", "V2.pt", "V3.pt"]
+
+    def no_training(*a, **k):
+        raise AssertionError("a job with a checkpoint was trained again")
+
+    monkeypatch.setattr(m5a, "train", no_training)
+    assert main(["train", "--phase", "1", *args]) == 0
+    pd.testing.assert_frame_equal(pd.read_parquet(seed_dir / "positions.parquet"), before, check_exact=True)
+    summary = json.loads((seed_dir / "training.json").read_text(encoding="utf-8"))
+    assert all(r["resumed_from_checkpoint"] for r in summary) and len(summary) == 3
+    entries = [json.loads(x) for x in (tmp_path / "runs" / "registry.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len({e["config_hash"] for e in entries}) == len({json.loads(x)["config_hash"] for x in trials.splitlines()})
+    assert not list((tmp_path / "runs").rglob("*.tmp"))
