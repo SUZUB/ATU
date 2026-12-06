@@ -2,6 +2,9 @@
 
 Status: Draft (M0), awaiting review · Date: 2026-11-26
 
+> Costs amended by ADR 0012 (flat 2 bps gate, tiered sensitivity).
+
+
 ## Context
 The papers' pre-cost Sharpe ratios do not survive realistic costs.
 

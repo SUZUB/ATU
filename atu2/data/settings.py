@@ -97,12 +97,42 @@ class CrossCheckSettings:
 
 
 @dataclass(frozen=True)
+class SpreadSettings:
+    """
+    Quote sampling for the cost-tier calibration (ADR 0012). Each sampled session contributes
+    one request of up to `quotes_per_request` quotes per time in `sample_times` (New York
+    time), each window `sample_seconds` long; every `every_n_sessions`-th session of the
+    protocol's calibration window is sampled.
+    """
+
+    quotes_url: str
+    assets_url: str
+    sample_times: tuple[str, ...]
+    sample_seconds: int
+    every_n_sessions: int
+    quotes_per_request: int
+
+    def validate(self) -> None:
+        """Times parse; counts are positive."""
+        for t in self.sample_times:
+            try:
+                pd.Timestamp(f"2000-01-01 {t}")
+            except ValueError as e:
+                raise ConfigTypeError(f"spreads.sample_times: '{t}' is not HH:MM") from e
+        if self.sample_seconds < 1 or self.every_n_sessions < 1 or self.quotes_per_request < 1:
+            raise ConfigTypeError("spreads: sample_seconds, every_n_sessions, quotes_per_request must be >= 1")
+        if "{symbol}" not in self.quotes_url or "{symbol}" not in self.assets_url:
+            raise ConfigTypeError("spreads: quotes_url and assets_url need a {symbol} placeholder")
+
+
+@dataclass(frozen=True)
 class DataConfig:
     """configs/data.yaml."""
 
     download: DownloadSettings
     validation: ValidationSettings
     cross_check: CrossCheckSettings
+    spreads: SpreadSettings
 
     @property
     def raw_dir(self) -> Path:

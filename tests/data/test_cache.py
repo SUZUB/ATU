@@ -113,3 +113,15 @@ def test_empty_download_and_empty_rebuild_raise(tmp_path):
 def test_missing_cache_file_reads_none(tmp_path):
     cache = BarCache(tmp_path / "nothing", "sip")
     assert cache.read("AAA") is None and cache.manifest() == {} and cache.tickers() == []
+
+
+def test_read_before_and_liquidity_reader(tmp_path):
+    cache = BarCache(tmp_path, "sip")
+    bars = make_bars("2023-01-03", 60, seed=9)
+    cache.write("AAA", bars, "sip")
+    cut = bars.index[40]
+    early = cache.read("AAA", before=cut)
+    assert early.index[-1] < cut and len(early) == 40
+    liq = cache.read_liquidity("AAA", since=cut)
+    assert list(liq.columns) == ["close", "volume"] and liq.index[0] == cut and len(liq) == 20
+    assert cache.read_liquidity("ZZZ", since=cut) is None

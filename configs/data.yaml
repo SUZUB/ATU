@@ -40,3 +40,15 @@ cross_check:
   # Fail when more than this share of overlapping days disagree.
   max_mismatch_share: 0.02
   min_overlap_days: 200
+
+spreads:
+  # Cost-tier calibration (ADR 0012, `atu2 data spreads`): median quoted half-spread from Alpaca
+  # historical quotes, plus shortable / easy-to-borrow flags from the trading API (read only).
+  quotes_url: "https://data.alpaca.markets/v2/stocks/{symbol}/quotes"
+  assets_url: "https://paper-api.alpaca.markets/v2/assets/{symbol}"
+  # New York times sampled in each sampled session; each window lasts sample_seconds.
+  sample_times: ["10:30", "12:30", "15:30"]
+  sample_seconds: 60
+  # Sample every n-th session of the 60-session window (20 sessions x 3 times per ticker).
+  every_n_sessions: 3
+  quotes_per_request: 1000

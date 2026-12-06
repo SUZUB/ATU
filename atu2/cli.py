@@ -4,6 +4,10 @@
     atu2 data validate        validate every cached ticker (no network)
     atu2 data report          paste-back summary: counts, date ranges, hashes, findings (no network)
     atu2 data universe-check  apply the universe rule; uses cached data when present (no network)
+    atu2 data spreads         cost-tier calibration table: quoted half-spreads, tiers, borrow flags (needs keys)
+    atu2 backtest             baselines on development data (bars before the holdout), cost sweep, registry
+    atu2 evaluate --run ID    placebo and gate PASS/FAIL for a saved run
+    atu2 report --run ID      one-page report (Markdown + HTML); --compare ID checks two runs are identical
 
 Keys are read from the environment only (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the
 aliases ALPACA_API_KEY / ALPACA_API_SECRET). Nothing printed or logged contains a key.
@@ -19,6 +23,9 @@ from typing import Any
 
 import pandas as pd
 
+from atu2.backtest.engine import with_flat_cost
+from atu2.core.calendars import trading_days
+from atu2.core.config import GateConfig, gate_hash, load_gate
 from atu2.core.credentials import AlpacaCredentials, alpaca_credentials
 from atu2.core.errors import (
     ATUError,
@@ -29,17 +36,39 @@ from atu2.core.errors import (
     SourceUnavailableError,
 )
 from atu2.core.logging import configure_logging, get_logger, new_run_id
+from atu2.core.protocol import Protocol, load_protocol, protocol_hash
 from atu2.data.alpaca_client import AlpacaDailyClient, last_complete_session
 from atu2.data.cache import BarCache, update_ticker
 from atu2.data.cross_check import DailyPriceSource, StooqSource, cross_check
 from atu2.data.settings import DataConfig, load_data_config, load_universe
+from atu2.data.spreads import AlpacaQuoteClient, calibration_table, sample_windows, tier_summary
 from atu2.data.universe import apply_rule, build_price_frame, missing_asset_classes
 from atu2.data.validators import findings
+from atu2.datasets.holdout_guard import HoldoutGuard
+from atu2.datasets.loader import load_development
+from atu2.evaluation.report import render
+from atu2.experiments.registry import Registry
+from atu2.experiments.runner import (
+    evaluate_run,
+    load_experiment,
+    load_series,
+    main_keys,
+    run_baselines,
+    save_run,
+    series_key,
+)
 
 DEFAULT_DATA_CONFIG = "configs/data.yaml"
 DEFAULT_UNIVERSE = "configs/universe.yaml"
 PROBE_TICKER = "SPY"
 SOURCE_UNAVAILABLE = "source unavailable"
+DEFAULT_EXPERIMENT = "configs/backtest.yaml"
+DEFAULT_GATE = "configs/gate.yaml"
+DEFAULT_GATE_RECORD = "configs/gate.sha256"
+DEFAULT_PROTOCOL = "configs/protocol.yaml"
+DEFAULT_PROTOCOL_RECORD = "configs/protocol.sha256"
+DEFAULT_RUNS = "runs"
+EXIT_IMPLAUSIBLE = 3
 
 log = get_logger("cli")
 
@@ -62,6 +91,14 @@ def make_client(cfg: DataConfig, creds: AlpacaCredentials) -> AlpacaDailyClient:
 def make_second_source(cfg: DataConfig) -> DailyPriceSource:
     """Second price source named in configs/data.yaml."""
     return StooqSource()
+
+
+def make_quote_client(cfg: DataConfig, creds: AlpacaCredentials) -> AlpacaQuoteClient:
+    """Quote and asset-flag client for the cost-tier calibration."""
+    d = cfg.download
+    return AlpacaQuoteClient(
+        credentials=creds, settings=cfg.spreads, feed=d.feed, pause_seconds=d.pause_seconds, max_retries=d.max_retries
+    )
 
 
 # ----------------------------------------------------------------- helpers
@@ -278,6 +315,206 @@ def cmd_universe_check(args: argparse.Namespace, cfg: DataConfig) -> int:
     return 1 if gaps else 0
 
 
+def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Cost-tier calibration table (ADR 0012). Prints and saves it; applies nothing."""
+    protocol = load_protocol(args.protocol, args.protocol_record)
+    tiers = protocol.costs.tiered_sensitivity
+    tickers = args.tickers or load_universe(args.universe).tickers
+    try:
+        creds = alpaca_credentials()
+    except (MissingSecretError, ConflictingCredentialError) as e:
+        _out(f"ERROR: {e}")
+        return 2
+    client = make_quote_client(cfg, creds)
+    cache = _cache_for(cfg, args.feed)
+    last = last_complete_session(None, cfg.download.settle_time)
+    days = trading_days(last - pd.Timedelta(days=int(tiers.calibration_window_sessions * 1.6) + 10), last)
+    window = days[-tiers.calibration_window_sessions :]
+    since = pd.Timestamp(window[0])
+    dollar_volume = {}
+    for t in tickers:
+        liq = cache.read_liquidity(t, since)
+        if liq is None or len(liq) == 0:
+            _out(f"ERROR: {t}: no cached bars since {since.date()}; run 'atu2 data download' first")
+            return 2
+        dollar_volume[t] = float((liq["close"] * liq["volume"]).median())
+    windows = sample_windows(last, tiers.calibration_window_sessions, cfg.spreads)
+    _out(
+        f"calibration window: {since.date()} -> {last.date()} ({len(window)} sessions); "
+        f"{len(windows)} quote windows per ticker; {len(tickers)} tickers"
+    )
+    spreads, borrow = {}, {}
+    for i, t in enumerate(tickers, 1):
+        spreads[t] = client.half_spreads(t, windows)
+        borrow[t] = client.borrow_flags(t)
+        _out(f"  [{i}/{len(tickers)}] {t}: {len(spreads[t])} quotes")
+    table = calibration_table(pd.Series(dollar_volume), spreads, borrow, tiers.tier_bps)
+    summary = tier_summary(table)
+    _out("\n=== ATU 2 cost-tier calibration (paste this back; it contains no keys) ===")
+    _out(f"{'ticker':<7}{'med$vol':>10}{'tier':>5}{'bps':>5}{'med_hs':>8}{'p90_hs':>8}{'quotes':>8}  borrow")
+    for t, r in table.iterrows():
+        flag = "HARD TO BORROW?" if r["hard_to_borrow_flag"] else "ok"
+        _out(
+            f"{t!s:<7}{r['median_dollar_volume'] / 1e6:>9.0f}M{r['tier']:>5}{r['tier_bps']:>5g}"
+            f"{r['median_half_spread_bps']:>8.2f}{r['p90_half_spread_bps']:>8.2f}{r['quotes']:>8}  "
+            f"{flag} (shortable={r['shortable']}, easy_to_borrow={r['easy_to_borrow']})"
+        )
+    _out("\ntier  members  tier_bps  median_hs  max_hs  bps>=median")
+    for tier, r in summary.iterrows():
+        _out(
+            f"{tier!s:<6}{r['members']:>7}{r['tier_bps']:>10g}{r['median_half_spread_bps']:>11.2f}"
+            f"{r['max_half_spread_bps']:>8.2f}  {bool(r['tier_bps_covers_median'])}"
+        )
+    report = _write_report(
+        cfg,
+        f"spreads_{new_run_id()}",
+        {
+            "window": [str(since.date()), str(last.date())],
+            "requests": client.requests_made,
+            "table": table.reset_index().to_dict(orient="records"),
+            "tiers": summary.reset_index().to_dict(orient="records"),
+        },
+    )
+    _out(f"\nreport: {report}")
+    _out(f"NOT APPLIED: tiered costs are used only after the owner approves this table into {tiers.approval_file}.")
+    return 0
+
+
+def _frozen(args: argparse.Namespace) -> tuple[GateConfig, str, Protocol]:
+    gate = load_gate(args.gate, args.gate_record)
+    protocol = load_protocol(args.protocol, args.protocol_record)
+    if protocol.costs.gate_flat_bps != gate.central_cost_bps:
+        raise ConfigError("protocol.costs.gate_flat_bps differs from gate.central_cost_bps")
+    return gate, gate_hash(args.gate), protocol
+
+
+def _sweep_line(key: str, sweep: dict[str, dict[str, float]], levels: Sequence[float], central_bps: float) -> str:
+    cells = "".join(f"{sweep[f'{b:g}']['sharpe']:>8.2f}" for b in levels)
+    central = sweep[f"{central_bps:g}"]
+    return f"{key:<42}{cells}{central['turnover']:>9.3f}{central['breakeven_bps']:>10.1f}"
+
+
+def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Baselines on development data, cost sweep, run folder and registry entries."""
+    exp = load_experiment(args.config)
+    gate, ghash, protocol = _frozen(args)
+    if exp.main_timing != protocol.execution.returns or protocol.direction.main not in exp.directions:
+        raise ConfigError("experiment config disagrees with configs/protocol.yaml (timing or main direction)")
+    guard = HoldoutGuard.from_protocol(protocol.holdout)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = args.tickers or (cache.tickers() if args.all_cached else None)
+    if not tickers:
+        _out("ERROR: pass --tickers (the owner-confirmed universe) or --all-cached")
+        return 2
+    try:
+        dev = load_development(cache, tickers, guard, cfg.validation, exp.warm_up_days)
+    except DataError as e:
+        _out(f"STOP: {e}")
+        return 1
+    prices = dev.prices
+    _out(
+        f"development data: {prices.dates[0].date()} -> {prices.dates[-1].date()} ({len(prices.dates)} sessions, "
+        f"{len(prices.tickers)} assets); holdout from {guard.start.date()} is not loaded"
+    )
+    series = run_baselines(exp, prices, gate)
+    registry = Registry(Path(args.runs_dir) / "registry.jsonl")
+    run_id = new_run_id()
+    folder = save_run(
+        exp,
+        prices,
+        series,
+        gate,
+        run_id=run_id,
+        runs_dir=Path(args.runs_dir),
+        registry=registry,
+        extra={
+            "holdout_start": protocol.holdout.start,
+            "gate_hash": ghash,
+            "protocol_hash": protocol_hash(args.protocol),
+            "synthetic": bool(args.synthetic),
+        },
+    )
+    results = json.loads((folder / "results.json").read_text(encoding="utf-8"))["results"]
+    levels = list(gate.reported_cost_levels_bps)
+    first_key = next(iter(results))
+    _out(
+        f"\nrun {run_id}: {results[first_key]['first_date']} -> {results[first_key]['last_date']}; "
+        f"trials in registry: {registry.trial_count()}"
+    )
+    _out(
+        f"{'net Sharpe by one-way cost (bps)':<42}"
+        + "".join(f"{b:>8g}" for b in levels)
+        + f"{'turn/day':>9}{'BE bps':>10}"
+    )
+    for key in main_keys(exp):
+        _out(_sweep_line(key, results[key]["sweep"], levels, gate.central_cost_bps))
+    others = [t for t in exp.timings if t != exp.main_timing]
+    for timing in others:
+        _out(f"-- {timing} (reference only; shift = main minus this, at {gate.central_cost_bps:g} bps)")
+        for st in exp.strategies:
+            for d in exp.directions:
+                k, m = series_key(st, d, timing), series_key(st, d, exp.main_timing)
+                shift = (
+                    results[m]["sweep"][f"{gate.central_cost_bps:g}"]["sharpe"]
+                    - results[k]["sweep"][f"{gate.central_cost_bps:g}"]["sharpe"]
+                )
+                _out(_sweep_line(k, results[k]["sweep"], levels, gate.central_cost_bps) + f"   shift {shift:+.2f}")
+    _out(f"\nrun folder: {folder}\nnext: atu2 evaluate --run {run_id} --runs-dir {args.runs_dir}")
+    central = f"{gate.central_cost_bps:g}"
+    implausible = [k for k in main_keys(exp) if results[k]["sweep"][central]["sharpe"] > exp.max_plausible_net_sharpe]
+    if implausible and not args.synthetic:
+        _out(
+            f"STOP: net Sharpe above {exp.max_plausible_net_sharpe:g} at {central} bps on real data for "
+            f"{', '.join(implausible)}: treat as a bug until explained"
+        )
+        return EXIT_IMPLAUSIBLE
+    return 0
+
+
+def cmd_evaluate(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Placebo and gate for a saved run; writes gate.json."""
+    folder = Path(args.runs_dir) / args.run
+    exp = load_experiment(folder / "config.yaml")
+    gate, ghash, _ = _frozen(args)
+    out = evaluate_run(folder, exp, gate, ghash, Registry(Path(args.runs_dir) / "registry.jsonl"))
+    _out(f"gate hash {ghash}; deflated Sharpe uses {out['trial_count']} trial(s)")
+    for key, g in out["gates"].items():
+        _out(f"{key:<42}{g['verdict']}")
+        for c in g["checks"]:
+            _out(f"    {'ok  ' if c['passed'] else 'FAIL'} {c['reason']}")
+    return 0
+
+
+def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Renders the one-page report; with --compare, checks two runs have identical metrics."""
+    folder = Path(args.runs_dir) / args.run
+    results = json.loads((folder / "results.json").read_text(encoding="utf-8"))
+    if args.compare:
+        other = json.loads((Path(args.runs_dir) / args.compare / "results.json").read_text(encoding="utf-8"))
+        same = results["results"] == other["results"] and results["data_hash"] == other["data_hash"]
+        _out(f"runs {args.run} and {args.compare}: {'IDENTICAL metrics' if same else 'metrics DIFFER'}")
+        return 0 if same else 1
+    exp = load_experiment(folder / "config.yaml")
+    gate_path = folder / "gate.json"
+    gates = json.loads(gate_path.read_text(encoding="utf-8")) if gate_path.exists() else None
+    keys = main_keys(exp)
+    curves = {
+        k: with_flat_cost(
+            load_series(folder, k, exp.main_timing), results["central_cost_bps"], exp.borrow_bps_per_year
+        ).net
+        for k in keys
+    }
+    comparison = [
+        series_key(s, d, t) for t in exp.timings if t != exp.main_timing for s in exp.strategies for d in exp.directions
+    ]
+    markdown, page = render(results, gates, curves, keys, comparison)
+    (folder / "report.md").write_text(markdown, encoding="utf-8")
+    (folder / "report.html").write_text(page, encoding="utf-8")
+    _out(markdown)
+    _out(f"written: {folder / 'report.md'} and report.html")
+    return 0
+
+
 # ----------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     """Builds the argparse tree for every command."""
@@ -299,7 +536,41 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "download":
             p.add_argument("--no-cross-check", action="store_true", help="skip the second-source comparison")
         p.set_defaults(func=func)
+    p = dsub.add_parser("spreads", help="cost-tier calibration table from Alpaca quotes (needs keys; applies nothing)")
+    _common(p)
+    p.add_argument("--universe", default=DEFAULT_UNIVERSE, help="path to configs/universe.yaml")
+    p.add_argument("--tickers", nargs="+", help="tickers to calibrate (default: universe candidates)")
+    p.add_argument("--feed", choices=["sip", "iex"], help="cache feed to read (default: data.yaml)")
+    p.set_defaults(func=cmd_spreads)
+
+    p = sub.add_parser("backtest", help="baselines on development data (M2)")
+    _common(p)
+    p.add_argument("--config", default=DEFAULT_EXPERIMENT, help="experiment config")
+    p.add_argument("--data-dir", help="cache root (default: data.yaml download.data_dir)")
+    p.add_argument("--tickers", nargs="+", help="assets to trade (the owner-confirmed universe)")
+    p.add_argument("--all-cached", action="store_true", help="trade every cached ticker (synthetic samples)")
+    p.add_argument("--synthetic", action="store_true", help="mark the run as synthetic (no implausibility stop)")
+    p.set_defaults(func=cmd_backtest)
+    for name, func, help_text in (
+        ("evaluate", cmd_evaluate, "placebo and gate PASS/FAIL for a saved run"),
+        ("report", cmd_run_report, "one-page report for a saved run"),
+    ):
+        p = sub.add_parser(name, help=help_text)
+        _common(p)
+        p.add_argument("--run", required=True, help="run id (folder under --runs-dir)")
+        if name == "report":
+            p.add_argument("--compare", help="another run id: exit 0 only if both runs have identical metrics")
+        p.set_defaults(func=func)
     return parser
+
+
+def _common(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--data-config", default=DEFAULT_DATA_CONFIG, help="path to configs/data.yaml")
+    p.add_argument("--gate", default=DEFAULT_GATE, help="frozen gate config")
+    p.add_argument("--gate-record", default=DEFAULT_GATE_RECORD, help="recorded gate hash")
+    p.add_argument("--protocol", default=DEFAULT_PROTOCOL, help="frozen protocol config")
+    p.add_argument("--protocol-record", default=DEFAULT_PROTOCOL_RECORD, help="recorded protocol hash")
+    p.add_argument("--runs-dir", default=DEFAULT_RUNS, help="run folders and registry.jsonl")
 
 
 def main(argv: Sequence[str] | None = None) -> int:

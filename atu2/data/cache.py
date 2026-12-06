@@ -73,16 +73,33 @@ class BarCache:
         """Tickers with a cached file, sorted."""
         return sorted(p.name.removesuffix("_1d.parquet") for p in self.root.glob("*_1d.parquet"))
 
-    def read(self, ticker: str) -> pd.DataFrame | None:
-        """Cached bars (date index, BAR_COLUMNS as float) or None."""
+    def read(self, ticker: str, before: pd.Timestamp | None = None) -> pd.DataFrame | None:
+        """
+        Cached bars (date index, BAR_COLUMNS as float) or None. With `before`, only rows dated
+        strictly before it are loaded (Parquet row filter), so later rows, e.g. holdout
+        dates, never reach memory.
+        """
         p = self.path(ticker)
         if not p.exists():
             return None
-        df = pd.read_parquet(p)
+        filters = None if before is None else [("date", "<", pd.Timestamp(before))]
+        df = pd.read_parquet(p, filters=filters)
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date")[list(BAR_COLUMNS)].astype(float)
         df.index = pd.DatetimeIndex(df.index, name="date")
         return df
+
+    def read_liquidity(self, ticker: str, since: pd.Timestamp) -> pd.DataFrame | None:
+        """
+        Only close and volume from `since` on (cost-tier calibration, ADR 0012). Used by
+        `atu2 data spreads` alone; never feeds returns, features or backtests.
+        """
+        p = self.path(ticker)
+        if not p.exists():
+            return None
+        df = pd.read_parquet(p, columns=["date", "close", "volume"], filters=[("date", ">=", pd.Timestamp(since))])
+        df["date"] = pd.to_datetime(df["date"])
+        return df.set_index("date").astype(float)
 
     def manifest(self) -> dict[str, dict[str, Any]]:
         """Per-ticker metadata and hashes."""
