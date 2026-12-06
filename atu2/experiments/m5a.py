@@ -141,7 +141,7 @@ def folds_for(ctx: Context) -> list[Fold]:
     """The frozen folds; training rows start where the largest base set (C) is defined for every asset."""
     panel = build_features(ctx.prices, ctx.protocol.features, "C")
     lev, _, _ = market_arrays(ctx)
-    complete = np.isfinite(panel.values).all(axis=2).all(axis=1) & np.isfinite(lev).all(axis=1)
+    complete = np.all(np.isfinite(panel.values), axis=(1, 2)) & np.all(np.isfinite(lev), axis=1)
     first = ctx.prices.dates[int(np.argmax(complete))]
     return make_folds(ctx.prices.dates, ctx.plan.folds, ctx.guard, first_usable=first)
 
