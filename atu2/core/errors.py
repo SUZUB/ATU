@@ -50,6 +50,14 @@ class RateLimitError(DataSourceError):
     """The provider kept answering HTTP 429 after every retry."""
 
 
+class SourceUnavailableError(DataSourceError):
+    """A second (cross-check) source could not be reached or served no usable data.
+
+    This says nothing about whether the primary data is right, so it is reported as
+    "source unavailable", never as a mismatch (ADR 0009).
+    """
+
+
 class CacheRewriteError(DataError):
     """Cached history and a fresh re-download disagree in a way that cannot be repaired."""
 
