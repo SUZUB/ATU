@@ -1,10 +1,23 @@
 """FR-08 golden tests: baselines against independent hand calculations, plus causality (T-LEAK-1 style)."""
 
+from dataclasses import replace
+
 import numpy as np
 import pandas as pd
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+from hypothesis.extra.numpy import arrays
 
-from atu2.backtest.baselines import BaselineSettings, baseline_weights, ewm_volatility, macd_signal, signal
+from atu2.backtest.baselines import (
+    BaselineSettings,
+    baseline_weights,
+    cap_gross_exposure,
+    ewm_volatility,
+    gross_exposure,
+    macd_signal,
+    signal,
+)
 from atu2.core.types import PriceFrame
 from atu2.data.universe import build_price_frame
 from tests.synthetic.frames import market_frame
@@ -14,6 +27,7 @@ S = BaselineSettings(
     vol_target_annual=0.15,
     vol_ewm_span_days=20,
     max_vol_scale=10.0,
+    max_gross_exposure=100.0,  # not binding here: the hand calculations check the uncapped formula
     tsmom_lookback_days=10,
     macd_pairs_days=((2, 6), (4, 12)),
     macd_price_std_days=10,
@@ -83,9 +97,11 @@ def test_unknown_baseline_raises_and_settings_are_checked():
     with pytest.raises(ValueError):
         signal("rsi", _frame(), S)  # type: ignore[arg-type]
     with pytest.raises(ValueError):
-        BaselineSettings(0.15, 20, 10.0, 10, ((12, 6),), 10, 20).validate()
+        BaselineSettings(0.15, 20, 10.0, 2.0, 10, ((12, 6),), 10, 20).validate()
     with pytest.raises(ValueError):
-        BaselineSettings(0.0, 20, 10.0, 10, ((2, 6),), 10, 20).validate()
+        BaselineSettings(0.0, 20, 10.0, 2.0, 10, ((2, 6),), 10, 20).validate()
+    with pytest.raises(ValueError):
+        BaselineSettings(0.15, 20, 10.0, 0.0, 10, ((2, 6),), 10, 20).validate()
 
 
 @pytest.mark.parametrize("name", ["tsmom", "macd", "long_only", "equal_vol"])
@@ -101,3 +117,29 @@ def test_weights_up_to_t_ignore_data_after_t(name):
     w_full = baseline_weights(name, full, S, "long_short").iloc[:cut]
     w_short = baseline_weights(name, short, S, "long_short")
     pd.testing.assert_frame_equal(w_full, w_short)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    w=arrays(np.float64, (30, 5), elements=st.floats(-5, 5, allow_nan=False, allow_subnormal=False)),
+    cap=st.floats(0.1, 10.0),
+)
+def test_gross_cap_is_never_exceeded_and_keeps_proportions(w, cap):
+    frame = pd.DataFrame(w)
+    capped = cap_gross_exposure(frame, cap)
+    assert (gross_exposure(capped) <= cap * (1 + 1e-12)).all()
+    under = gross_exposure(frame) <= cap
+    pd.testing.assert_frame_equal(capped[under], frame[under])  # untouched when under the cap
+    over = ~under & (gross_exposure(frame) > 0)
+    ratio = capped[over] / frame[over].replace(0.0, np.nan)
+    assert np.allclose(ratio.std(axis=1).fillna(0.0), 0.0)  # one factor per day
+
+
+def test_capped_baseline_respects_the_main_run_cap():
+    pf = _frame(n_assets=4, n_days=200)
+    tight = replace(S, max_gross_exposure=0.5)
+    capped = baseline_weights("equal_vol", pf, tight, "long_short")
+    uncapped = baseline_weights("equal_vol", pf, tight, "long_short", capped=False)
+    assert gross_exposure(capped).max() <= 0.5 + 1e-12
+    assert gross_exposure(uncapped).max() > 0.5
+    assert capped.isna().equals(uncapped.isna())

@@ -40,4 +40,10 @@ Every feature at date t uses data up to the close of t. Scalers are fitted on pa
 - Fold dates are proposed and frozen at the start of M4, before any training. They are not
   set in this ADR.
 
+**Overlap note (owner, 2026-12-06):** F's swing position (close - L) / (H - L) over 126 days
+overlaps with B's Donchian position, a channel position over 20, 55 and 120 days. A win of F
+over B could therefore come from the shared range information, not from the Fibonacci levels.
+So F is judged against P (the same swing features with placebo levels), not against B. F is
+adopted only when it beats P under the 2-of-3 fold rule. Beating B is necessary but not enough.
+
 **Excluded:** RSI, Bollinger bands, moving-average crosses, ADX, Ichimoku and candlestick patterns.

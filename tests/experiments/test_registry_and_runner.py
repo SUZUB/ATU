@@ -59,6 +59,15 @@ def test_t_det_1_two_runs_give_identical_metrics_and_reload_exactly(tmp_path):
     assert again.net.equals(series[key].net) and again.weights.equals(series[key].weights)
     # every configuration starts and ends on the same dates
     assert len({(s.gross.index[0], s.gross.index[-1]) for k, s in series.items() if "close" not in k}) == 1
+    # borrow reported with and without; exposure stats everywhere; capped main run, uncapped variant
+    r = a["results"]
+    main = r[key]
+    variant = r[series_key("tsmom", "long_short", "open_to_open", uncapped=True)]
+    assert main["net_sharpe_at_central_without_borrow"] >= main["sweep"]["2"]["sharpe"]  # borrow only costs
+    assert main["borrow_cost_per_year"] > 0 and CFG.borrow_bps_per_year == 50.0
+    assert main["gross_exposure"]["max"] <= CFG.baselines.max_gross_exposure + 1e-12
+    assert variant["gross_exposure"]["max"] >= main["gross_exposure"]["max"]
+    assert all({"mean", "p95", "max"} <= set(v["gross_exposure"]) for v in r.values())
     gates = evaluate_run(folders[0], CFG, GATE, "gh", reg)
     assert set(gates["gates"]) == set(main_keys(CFG)) and (folders[0] / "gate.json").exists()
 

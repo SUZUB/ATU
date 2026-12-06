@@ -49,6 +49,7 @@ from atu2.datasets.loader import load_development
 from atu2.evaluation.report import render
 from atu2.experiments.registry import Registry
 from atu2.experiments.runner import (
+    ExperimentConfig,
     evaluate_run,
     load_experiment,
     load_series,
@@ -333,11 +334,11 @@ def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
     since = pd.Timestamp(window[0])
     dollar_volume = {}
     for t in tickers:
-        liq = cache.read_liquidity(t, since)
-        if liq is None or len(liq) == 0:
+        dv = cache.read_dollar_volume(t, since)
+        if dv is None or len(dv) == 0:
             _out(f"ERROR: {t}: no cached bars since {since.date()}; run 'atu2 data download' first")
             return 2
-        dollar_volume[t] = float((liq["close"] * liq["volume"]).median())
+        dollar_volume[t] = float(dv.median())
     windows = sample_windows(last, tiers.calibration_window_sessions, cfg.spreads)
     _out(
         f"calibration window: {since.date()} -> {last.date()} ({len(window)} sessions); "
@@ -394,6 +395,43 @@ def _sweep_line(key: str, sweep: dict[str, dict[str, float]], levels: Sequence[f
     return f"{key:<42}{cells}{central['turnover']:>9.3f}{central['breakeven_bps']:>10.1f}"
 
 
+def _print_tables(exp: ExperimentConfig, results: dict[str, Any], gate: GateConfig) -> None:
+    """Cost sweep (main, uncapped variant, other timings) with borrow and exposure columns."""
+    levels = list(gate.reported_cost_levels_bps)
+    c = gate.central_cost_bps
+    ck = f"{c:g}"
+    head = f"{'net Sharpe by one-way cost (bps)':<42}" + "".join(f"{b:>8g}" for b in levels)
+    _out(f"{head}{'turn/day':>9}{'BE bps':>10}{'noBorrow':>9}  gross mean/p95/max")
+
+    def line(key: str) -> str:
+        r = results[key]
+        g = r["gross_exposure"]
+        return (
+            _sweep_line(key, r["sweep"], levels, c)
+            + f"{r['net_sharpe_at_central_without_borrow']:>9.2f}"
+            + f"  {g['mean']:.2f}/{g['p95']:.2f}/{g['max']:.2f}"
+        )
+
+    for key in main_keys(exp):
+        _out(line(key))
+    cap = exp.baselines.max_gross_exposure
+    _out(f"-- without the {cap:g}x gross cap (variant; shift = capped minus uncapped at {ck} bps)")
+    for st in exp.strategies:
+        for d in exp.directions:
+            k, m = series_key(st, d, exp.main_timing, uncapped=True), series_key(st, d, exp.main_timing)
+            _out(line(k) + f"   shift {results[m]['sweep'][ck]['sharpe'] - results[k]['sweep'][ck]['sharpe']:+.2f}")
+    for timing in (t for t in exp.timings if t != exp.main_timing):
+        _out(f"-- {timing} (reference only; shift = main minus this, at {ck} bps)")
+        for st in exp.strategies:
+            for d in exp.directions:
+                k, m = series_key(st, d, timing), series_key(st, d, exp.main_timing)
+                _out(line(k) + f"   shift {results[m]['sweep'][ck]['sharpe'] - results[k]['sweep'][ck]['sharpe']:+.2f}")
+    _out(
+        f"(flat one-way bps; short borrow {exp.borrow_bps_per_year:g} bps/yr on short notional; "
+        "noBorrow = net Sharpe at the central cost without borrow)"
+    )
+
+
 def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
     """Baselines on development data, cost sweep, run folder and registry entries."""
     exp = load_experiment(args.config)
@@ -404,8 +442,11 @@ def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
     cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
     tickers = args.tickers or (cache.tickers() if args.all_cached else None)
     if not tickers:
-        _out("ERROR: pass --tickers (the owner-confirmed universe) or --all-cached")
-        return 2
+        universe = load_universe(args.universe, args.universe_record)
+        if universe.status != "confirmed":
+            _out("ERROR: the universe is not confirmed: pass --tickers or --all-cached")
+            return 2
+        tickers = list(universe.confirmed)
     try:
         dev = load_development(cache, tickers, guard, cfg.validation, exp.warm_up_days)
     except DataError as e:
@@ -435,30 +476,12 @@ def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
         },
     )
     results = json.loads((folder / "results.json").read_text(encoding="utf-8"))["results"]
-    levels = list(gate.reported_cost_levels_bps)
     first_key = next(iter(results))
     _out(
         f"\nrun {run_id}: {results[first_key]['first_date']} -> {results[first_key]['last_date']}; "
         f"trials in registry: {registry.trial_count()}"
     )
-    _out(
-        f"{'net Sharpe by one-way cost (bps)':<42}"
-        + "".join(f"{b:>8g}" for b in levels)
-        + f"{'turn/day':>9}{'BE bps':>10}"
-    )
-    for key in main_keys(exp):
-        _out(_sweep_line(key, results[key]["sweep"], levels, gate.central_cost_bps))
-    others = [t for t in exp.timings if t != exp.main_timing]
-    for timing in others:
-        _out(f"-- {timing} (reference only; shift = main minus this, at {gate.central_cost_bps:g} bps)")
-        for st in exp.strategies:
-            for d in exp.directions:
-                k, m = series_key(st, d, timing), series_key(st, d, exp.main_timing)
-                shift = (
-                    results[m]["sweep"][f"{gate.central_cost_bps:g}"]["sharpe"]
-                    - results[k]["sweep"][f"{gate.central_cost_bps:g}"]["sharpe"]
-                )
-                _out(_sweep_line(k, results[k]["sweep"], levels, gate.central_cost_bps) + f"   shift {shift:+.2f}")
+    _print_tables(exp, results, gate)
     _out(f"\nrun folder: {folder}\nnext: atu2 evaluate --run {run_id} --runs-dir {args.runs_dir}")
     central = f"{gate.central_cost_bps:g}"
     implausible = [k for k in main_keys(exp) if results[k]["sweep"][central]["sharpe"] > exp.max_plausible_net_sharpe]
@@ -507,7 +530,8 @@ def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
     comparison = [
         series_key(s, d, t) for t in exp.timings if t != exp.main_timing for s in exp.strategies for d in exp.directions
     ]
-    markdown, page = render(results, gates, curves, keys, comparison)
+    variants = [series_key(s, d, exp.main_timing, uncapped=True) for s in exp.strategies for d in exp.directions]
+    markdown, page = render(results, gates, curves, keys, comparison, variant_keys=variants)
     (folder / "report.md").write_text(markdown, encoding="utf-8")
     (folder / "report.html").write_text(page, encoding="utf-8")
     _out(markdown)
@@ -547,7 +571,9 @@ def build_parser() -> argparse.ArgumentParser:
     _common(p)
     p.add_argument("--config", default=DEFAULT_EXPERIMENT, help="experiment config")
     p.add_argument("--data-dir", help="cache root (default: data.yaml download.data_dir)")
-    p.add_argument("--tickers", nargs="+", help="assets to trade (the owner-confirmed universe)")
+    p.add_argument("--tickers", nargs="+", help="assets to trade (default: the confirmed universe)")
+    p.add_argument("--universe", default=DEFAULT_UNIVERSE, help="path to configs/universe.yaml")
+    p.add_argument("--universe-record", default="configs/universe.sha256", help="recorded universe hash")
     p.add_argument("--all-cached", action="store_true", help="trade every cached ticker (synthetic samples)")
     p.add_argument("--synthetic", action="store_true", help="mark the run as synthetic (no implausibility stop)")
     p.set_defaults(func=cmd_backtest)

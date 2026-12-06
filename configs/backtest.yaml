@@ -10,13 +10,14 @@ directions: [long_short, long_flat]  # ADR 0011: long/short is the main run, lon
 timings: [open_to_open, close_to_close]
 main_timing: open_to_open         # ADR 0013; close_to_close is reported only to show the shift
 neighbour_scales: [0.75, 1.25]    # gate check: lookbacks scaled by these keep half the Sharpe
-borrow_bps_per_year: 0.0          # short-borrow carry; 0 until the borrow check (ADR 0012) is done
+borrow_bps_per_year: 50.0         # short-borrow carry on short notional, all funds, until borrow flags are approved (ADR 0012)
 max_plausible_net_sharpe: 2.0     # net Sharpe above this at 2 bps on real data is treated as a bug
 
 baselines:
   vol_target_annual: 0.15         # per-asset volatility target, annual fraction (reference paper)
   vol_ewm_span_days: 60
   max_vol_scale: 10.0             # cap on target / realised volatility per asset
+  max_gross_exposure: 2.0         # main run: sum |w| capped at 2x capital; the uncapped variant is also reported
   tsmom_lookback_days: 252
   macd_pairs_days: [[8, 24], [16, 48], [32, 96]]   # same pairs as protocol feature set A
   macd_price_std_days: 63

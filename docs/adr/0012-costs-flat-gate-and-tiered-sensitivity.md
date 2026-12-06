@@ -24,12 +24,18 @@ Amends ADR 0006.
 ## Liquidity exception to the holdout rule (owner-directed)
 The calibration window is the latest ~60 sessions, which fall in the holdout. This is allowed
 only under these limits:
-- the command reads only close x volume (`BarCache.read_liquidity`) and quotes, never returns;
+- the command reads only quotes and daily dollar volume (`BarCache.read_dollar_volume`, the
+  audited path in ADR 0010), never prices or returns;
 - no feature, backtest or model uses these values;
 - the output is a cost assumption for a sensitivity table, not a result.
 
 The owner can veto this and ask for a window ending 2023-12-04 instead.
 
-## Consequences
-- Until the owner approves a borrow-cost figure, short borrow is 0. Long/short results are
-  therefore slightly optimistic for any fund flagged as hard to borrow.
+## Short borrow (owner decision, 2026-12-06)
+- Until the borrow flags are approved, every fund pays **50 bps a year on short notional**
+  (`configs/backtest.yaml` borrow_bps_per_year). It is charged daily as 50 / 10 000 / 252 x
+  sum of the short weights.
+- Long/short results are reported with this carry (the main figure) and without it
+  (the `noBorrow` column), at the central cost.
+- Once the flags are approved, funds flagged as hard to borrow get their own rate in a
+  follow-up ADR.

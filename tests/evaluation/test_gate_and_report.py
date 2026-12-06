@@ -102,12 +102,21 @@ def test_report_renders_tables_gate_and_svg():
         "trial_count": 4,
         "central_cost_bps": 2.0,
         "cost_levels_bps": [0.0, 1.0, 2.0, 3.0, 5.0],
-        "results": {"k/ls/oo": {"sweep": {f"{b:g}": v for b, v in sweep.to_dict(orient="index").items()}}},
+        "results": {
+            "k/ls/oo": {
+                "sweep": {f"{b:g}": v for b, v in sweep.to_dict(orient="index").items()},
+                "net_sharpe_at_central_without_borrow": 0.5,
+                "gross_exposure": {"mean": 1.2, "p95": 1.9, "max": 2.0},
+            }
+        },
     }
     gates = {"gate_hash": "gh", "trial_count": 4, "gates": {"k/ls/oo": {"verdict": "FAIL", "reasons": ["x too low"]}}}
     md, page = render(results, gates, {"k/ls/oo": rs.net}, ["k/ls/oo"], [])
     assert "| k/ls/oo |" in md and "**FAIL**" in md and "x too low" in md and "`gh`" in md
     assert "<svg" in page and "<polyline" in page
+    assert "| k/ls/oo | 1.20 | 1.90 | 2.00 | 0.50 |" in md
+    md3, _ = render(results, None, {}, ["k/ls/oo"], [], variant_keys=["k/ls/oo"])
+    assert "without the portfolio gross cap" in md3
     md2, _ = render(results, None, {}, ["k/ls/oo"], ["k/ls/oo"])
     assert "Not evaluated yet" in md2 and "Timing comparison" in md2
     assert equity_svg({}, "t") == ""

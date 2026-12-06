@@ -16,6 +16,11 @@ sigma_t,i is the annualised EWM volatility (span `vol_ewm_span_days`) of daily c
 returns up to t; N_t the number of tradable assets at t. long_only uses w = 1 / N_t.
 Weights are NaN where an asset is not tradable (warm-up, missing data).
 
+Portfolio gross-exposure cap (owner decision, 2026-12-06): when sum_i |w_t,i| exceeds
+`gross_cap`, every weight of that day is scaled down by the same factor so the gross is
+exactly the cap. The main run uses `max_gross_exposure` (2.0); `gross_cap=None` gives the
+uncapped variant that is reported next to it.
+
 `scale` multiplies every lookback; the gate's neighbouring-settings check runs scale 0.75 and 1.25.
 """
 
@@ -42,6 +47,7 @@ class BaselineSettings:
     vol_target_annual: float
     vol_ewm_span_days: int
     max_vol_scale: float
+    max_gross_exposure: float
     tsmom_lookback_days: int
     macd_pairs_days: tuple[tuple[int, int], ...]
     macd_price_std_days: int
@@ -51,6 +57,8 @@ class BaselineSettings:
         """Positive parameters, fast < slow in every MACD pair."""
         if self.vol_target_annual <= 0 or self.max_vol_scale <= 0 or self.vol_ewm_span_days < 2:
             raise ValueError("baselines: vol target, max scale > 0 and span >= 2 required")
+        if self.max_gross_exposure <= 0:
+            raise ValueError("baselines: max_gross_exposure must be > 0")
         if any(s >= slow for s, slow in self.macd_pairs_days):
             raise ValueError("baselines: every MACD pair needs fast < slow")
 
@@ -99,8 +107,26 @@ def signal(name: BaselineName, prices: PriceFrame, s: BaselineSettings, scale: f
     raise ValueError(f"unknown baseline '{name}'")
 
 
+def cap_gross_exposure(weights: pd.DataFrame, cap: float) -> pd.DataFrame:
+    """Scales each day's weights down proportionally so that sum_i |w_t,i| <= cap (NaN kept)."""
+    gross = weights.abs().sum(axis=1)
+    factor = (cap / gross.where(gross > cap)).fillna(1.0)
+    return weights.mul(factor, axis=0)
+
+
+def gross_exposure(weights: pd.DataFrame) -> pd.Series:
+    """Daily gross exposure sum_i |w_t,i| (fraction of capital)."""
+    return weights.abs().sum(axis=1)
+
+
 def baseline_weights(
-    name: BaselineName, prices: PriceFrame, s: BaselineSettings, direction: Direction, scale: float = 1.0
+    name: BaselineName,
+    prices: PriceFrame,
+    s: BaselineSettings,
+    direction: Direction,
+    scale: float = 1.0,
+    *,
+    capped: bool = True,
 ) -> pd.DataFrame:
     """Portfolio weights per asset (NaN where not tradable); see module docstring."""
     z = signal(name, prices, s, scale)
@@ -117,4 +143,5 @@ def baseline_weights(
     # an asset that is tradable but whose signal is still undefined stays flat; before any
     # asset has a defined weight the row is NaN (warm-up, dropped by the engine)
     any_defined = np.broadcast_to(w.notna().any(axis=1).to_numpy()[:, None], w.shape)
-    return w.fillna(0.0).where(any_defined).where(tradable)
+    w = w.fillna(0.0).where(any_defined).where(tradable)
+    return cap_gross_exposure(w, s.max_gross_exposure) if capped else w

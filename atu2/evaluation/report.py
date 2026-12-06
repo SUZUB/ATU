@@ -46,6 +46,22 @@ def sweep_table(results: Mapping[str, Any], keys: list[str], levels: list[float]
     return "\n".join(rows)
 
 
+def exposure_table(results: Mapping[str, Any], keys: list[str]) -> str:
+    """Markdown table: gross exposure (mean, 95th percentile, max) and net Sharpe without borrow."""
+    rows = [
+        "| configuration | gross mean | gross p95 | gross max | net Sharpe @central, no borrow |",
+        "|---|---|---|---|---|",
+    ]
+    for k in keys:
+        r = results[k]
+        g = r["gross_exposure"]
+        rows.append(
+            f"| {k} | {_fmt(g['mean'])} | {_fmt(g['p95'])} | {_fmt(g['max'])} | "
+            f"{_fmt(r['net_sharpe_at_central_without_borrow'])} |"
+        )
+    return "\n".join(rows)
+
+
 def gate_table(gates: Mapping[str, Any]) -> str:
     """Markdown table of gate verdicts and the first failing reason."""
     rows = ["| configuration | verdict | failed checks |", "|---|---|---|"]
@@ -86,6 +102,8 @@ def render(
     curves: Mapping[str, pd.Series],
     main_keys: list[str],
     comparison_keys: list[str],
+    *,
+    variant_keys: list[str] | None = None,
 ) -> tuple[str, str]:
     """(markdown, html) of the one-page report."""
     levels = [float(b) for b in results["cost_levels_bps"]]
@@ -99,6 +117,12 @@ def render(
         "## Net Sharpe by cost (main timing)",
         sweep_table(results["results"], main_keys, levels, results["central_cost_bps"]),
     ]
+    md += ["", "## Gross exposure and borrow", exposure_table(results["results"], main_keys)]
+    if variant_keys:
+        central = results["central_cost_bps"]
+        md += ["", "## Variant without the portfolio gross cap"]
+        md += [sweep_table(results["results"], variant_keys, levels, central), ""]
+        md += [exposure_table(results["results"], variant_keys)]
     if comparison_keys:
         md += [
             "",

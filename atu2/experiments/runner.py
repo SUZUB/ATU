@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 import yaml
 
-from atu2.backtest.baselines import BaselineName, BaselineSettings, Direction, baseline_weights
+from atu2.backtest.baselines import BaselineName, BaselineSettings, Direction, baseline_weights, gross_exposure
 from atu2.backtest.costs import CostModel
 from atu2.backtest.engine import run_backtest, with_flat_cost
 from atu2.core.config import GateConfig, load_config
@@ -75,9 +75,9 @@ def load_experiment(path: str | Path) -> ExperimentConfig:
     return load_config(path, ExperimentConfig)
 
 
-def series_key(strategy: str, direction: str, timing: str, scale: float = 1.0) -> str:
-    """Key of one evaluated configuration."""
-    base = f"{strategy}/{direction}/{timing}"
+def series_key(strategy: str, direction: str, timing: str, scale: float = 1.0, *, uncapped: bool = False) -> str:
+    """Key of one evaluated configuration ("/uncapped": without the portfolio gross cap)."""
+    base = f"{strategy}/{direction}/{timing}" + ("/uncapped" if uncapped else "")
     return base if scale == 1.0 else f"{base}@{scale:g}"
 
 
@@ -102,6 +102,9 @@ def run_baselines(cfg: ExperimentConfig, prices: PriceFrame, gate: GateConfig) -
                 for scale in scales:
                     w = baseline_weights(strategy, prices, cfg.baselines, direction, scale)
                     weights[series_key(strategy, direction, timing, scale)] = (w, timing)
+                if timing == cfg.main_timing:  # reported variant: no portfolio gross cap
+                    w = baseline_weights(strategy, prices, cfg.baselines, direction, capped=False)
+                    weights[series_key(strategy, direction, timing, uncapped=True)] = (w, timing)
     starts = [w.index[w.notna().any(axis=1).to_numpy()][0] for w, _ in weights.values() if w.notna().any().any()]
     ends = [f.index[f.notna().any(axis=1).to_numpy()][-1] for f in fwd.values()]
     if len(starts) < len(weights) or not ends:
@@ -126,8 +129,17 @@ def _stats(cfg: ExperimentConfig, rs: ReturnSeries, gate: GateConfig) -> dict[st
         seed=cfg.seed,
     )
     sweep = cost_sweep(rs, gate.reported_cost_levels_bps, cfg.borrow_bps_per_year)
+    no_borrow = with_flat_cost(rs, gate.central_cost_bps, 0.0)
+    gross = gross_exposure(rs.weights)
     return {
         "sweep": {f"{k:g}": v for k, v in sweep.to_dict(orient="index").items()},
+        "net_sharpe_at_central_without_borrow": sharpe_ratio(no_borrow.net.to_numpy()),
+        "borrow_cost_per_year": float(rs.borrow_cost.mean() * 252) if cfg.borrow_bps_per_year else 0.0,
+        "gross_exposure": {
+            "mean": float(gross.mean()),
+            "p95": float(gross.quantile(0.95)),
+            "max": float(gross.max()),
+        },
         "bootstrap_sharpe_ci_at_central": [lo, hi],
         "bootstrap_share_sharpe_le_0": p_le0,
         "direction_skill_p_value": skill,
