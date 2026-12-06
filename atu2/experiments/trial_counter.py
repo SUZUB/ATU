@@ -1,4 +1,3 @@
-"""Counts every trial, including failed and discarded ones, for the deflated Sharpe (FR-17, R02).
-
-Not implemented yet; see docs/BUILD_PLAN.md.
+"""Trial counting (FR-17, R02) lives in atu2.experiments.registry.Registry.trial_count: one trial
+per distinct configuration tried, failed and discarded ones included.
 """

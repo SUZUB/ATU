@@ -1,0 +1,32 @@
+# M2 baseline experiment (FR-08, FR-12, FR-13, FR-15). Development data only: the run reads
+# bars strictly before the holdout start in configs/protocol.yaml (2023-12-05).
+name: baselines_m2
+seed: 7
+feed: sip
+warm_up_days: 252                 # an asset is tradable from its 253rd trading day (FR-03)
+
+strategies: [tsmom, macd, long_only, equal_vol]
+directions: [long_short, long_flat]  # ADR 0011: long/short is the main run, long/flat reported too
+timings: [open_to_open, close_to_close]
+main_timing: open_to_open         # ADR 0013; close_to_close is reported only to show the shift
+neighbour_scales: [0.75, 1.25]    # gate check: lookbacks scaled by these keep half the Sharpe
+borrow_bps_per_year: 50.0         # short-borrow carry on short notional, all funds, until borrow flags are approved (ADR 0012)
+max_plausible_net_sharpe: 2.0     # net Sharpe above this at 2 bps on real data is treated as a bug
+
+baselines:
+  vol_target_annual: 0.15         # per-asset volatility target, annual fraction (reference paper)
+  vol_ewm_span_days: 60
+  max_vol_scale: 10.0             # cap on target / realised volatility per asset
+  max_gross_exposure: 2.0         # main run: sum |w| capped at 2x capital; the uncapped variant is also reported
+  tsmom_lookback_days: 252
+  macd_pairs_days: [[8, 24], [16, 48], [32, 96]]   # same pairs as protocol feature set A
+  macd_price_std_days: 63
+  macd_signal_std_days: 252
+
+evaluation:
+  bootstrap_block_days: 5
+  bootstrap_samples: 2000
+  skill_random_draws: 1000          # direction-skill diagnostic: block-random sign copies
+  sign_block_days: 21               # random signs are held for blocks of this many days per asset
+  placebo_runs: 20                  # gate placebo: median p-value over this many random-direction signals
+  placebo_bootstrap_samples: 500

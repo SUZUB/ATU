@@ -81,3 +81,74 @@ class PriceFrame:
     def tickers(self) -> list[str]:
         """Asset columns, in order."""
         return [str(c) for c in self.adj_close.columns]
+
+
+@dataclass(frozen=True)
+class ReturnSeries:
+    """
+    Interface contract backtest -> evaluation (docs/BUILD_PLAN.md, "Interface contracts").
+
+    Indexed by decision date t (signal after the close of t). Row t holds the P&L of the
+    weights decided at t over the return interval named by `timing` (open-to-open:
+    open t+1 -> open t+2; close-to-close: close t -> close t+1). All values are fractions
+    of capital per day. `cost` = `trading_cost` + `borrow_cost`, and `net` = `gross` - `cost`
+    exactly (checked). `turnover` is sum_i |w_t,i - w_t-1,i|; `weights` are the portfolio
+    weights per asset; `asset_returns` are the per-asset returns the weights earned.
+    """
+
+    gross: pd.Series
+    trading_cost: pd.Series
+    borrow_cost: pd.Series
+    cost: pd.Series
+    net: pd.Series
+    turnover: pd.Series
+    weights: pd.DataFrame
+    asset_returns: pd.DataFrame
+    timing: str
+
+    def __post_init__(self) -> None:
+        idx = self.gross.index
+        for name in ("trading_cost", "borrow_cost", "cost", "net", "turnover"):
+            if not getattr(self, name).index.equals(idx):
+                raise ContractError(f"ReturnSeries: '{name}' does not share the index of gross")
+        for name in ("weights", "asset_returns"):
+            if not getattr(self, name).index.equals(idx):
+                raise ContractError(f"ReturnSeries: '{name}' does not share the index of gross")
+        if not (self.trading_cost + self.borrow_cost).equals(self.cost):
+            raise ContractError("ReturnSeries: cost must equal trading_cost + borrow_cost exactly")
+        if not (self.gross - self.cost).equals(self.net):
+            raise ContractError("ReturnSeries: net must equal gross - cost exactly")
+
+
+@dataclass(frozen=True)
+class GateCheck:
+    """One gate criterion: observed value, threshold, pass flag and a plain-language reason."""
+
+    name: str
+    value: float
+    threshold: float
+    passed: bool
+    reason: str
+
+
+@dataclass(frozen=True)
+class GateResult:
+    """Interface contract evaluation -> report: PASS only when every check passes."""
+
+    checks: tuple[GateCheck, ...]
+    gate_hash: str
+
+    @property
+    def passed(self) -> bool:
+        """True when every check passed."""
+        return bool(self.checks) and all(c.passed for c in self.checks)
+
+    @property
+    def verdict(self) -> str:
+        """'PASS' or 'FAIL'."""
+        return "PASS" if self.passed else "FAIL"
+
+    @property
+    def reasons(self) -> list[str]:
+        """Reasons of the failed checks."""
+        return [c.reason for c in self.checks if not c.passed]

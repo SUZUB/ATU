@@ -2,6 +2,9 @@
 
 Status: Draft (M0), awaiting review · Date: 2026-11-26
 
+> Timing superseded by ADR 0013 (open-to-open, 2026-12-06).
+
+
 ## Context
 The reference papers use daily data; costs at daily frequency stay small enough to test honestly.
 

@@ -73,16 +73,44 @@ class BarCache:
         """Tickers with a cached file, sorted."""
         return sorted(p.name.removesuffix("_1d.parquet") for p in self.root.glob("*_1d.parquet"))
 
-    def read(self, ticker: str) -> pd.DataFrame | None:
-        """Cached bars (date index, BAR_COLUMNS as float) or None."""
+    def read(self, ticker: str, before: pd.Timestamp | None = None) -> pd.DataFrame | None:
+        """
+        Cached bars (date index, BAR_COLUMNS as float) or None. With `before`, only rows dated
+        strictly before it are loaded (Parquet row filter), so later rows, e.g. holdout
+        dates, never reach memory.
+        """
         p = self.path(ticker)
         if not p.exists():
             return None
-        df = pd.read_parquet(p)
+        filters = None if before is None else [("date", "<", pd.Timestamp(before))]
+        df = pd.read_parquet(p, filters=filters)
         df["date"] = pd.to_datetime(df["date"])
         df = df.set_index("date")[list(BAR_COLUMNS)].astype(float)
         df.index = pd.DatetimeIndex(df.index, name="date")
         return df
+
+    def read_dollar_volume(self, ticker: str, since: pd.Timestamp) -> pd.Series | None:
+        """
+        Narrow audited path for the cost-tier calibration (ADR 0010 exception, ADR 0012): daily
+        dollar volume (raw close x shares) from `since` on, as one Series and nothing else. No
+        price column leaves this method, so no return can be computed from its output. Every
+        call is logged. It is the only cache read allowed on holdout dates outside
+        `atu2 evaluate --final`, and only `atu2 data spreads` calls it.
+        """
+        p = self.path(ticker)
+        if not p.exists():
+            return None
+        df = pd.read_parquet(p, columns=["date", "close", "volume"], filters=[("date", ">=", pd.Timestamp(since))])
+        out = pd.Series(
+            (df["close"].astype(float) * df["volume"].astype(float)).to_numpy(),
+            index=pd.DatetimeIndex(pd.to_datetime(df["date"]), name="date"),
+            name="dollar_volume",
+        )
+        log.info(
+            "audited liquidity read",
+            extra={"fields": {"ticker": ticker, "since": str(pd.Timestamp(since).date()), "rows": len(out)}},
+        )
+        return out
 
     def manifest(self) -> dict[str, dict[str, Any]]:
         """Per-ticker metadata and hashes."""

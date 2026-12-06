@@ -2,6 +2,9 @@
 
 Status: Draft (M0), awaiting review · Date: 2026-11-26
 
+> Holdout length superseded by ADR 0010 (last three years, from 2023-12-05).
+
+
 ## Decision
 - Expanding-window walk-forward: an initial training period, then test blocks of about two
   years, retraining at each step.

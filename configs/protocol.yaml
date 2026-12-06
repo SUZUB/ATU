@@ -1,0 +1,98 @@
+# Research protocol: the owner's decisions of 2026-12-06 (ADRs 0010 to 0016).
+# FROZEN before any training. Never edit this file after a result has been seen.
+# Its content hash is recorded in configs/protocol.sha256 and checked by the tests
+# (python scripts/protocol_hash.py). Any change needs a new ADR and resets the trial count.
+version: 1
+decided: "2026-12-06"
+
+# ADR 0010. Holdout = last 3 years of bars. Boundary: first NYSE trading day on or after
+# 2023-12-05, which is 2023-12-05 itself (a Tuesday). Development data ends 2023-12-04.
+# Only the owner unlocks it (holdout_unlock.txt); tooling never creates that file.
+holdout:
+  boundary_rule: "first trading day on or after 2023-12-05"
+  start: "2023-12-05"
+  unlock_file: holdout_unlock.txt
+
+# ADR 0011. Long/short is the main run; a long/flat variant is always reported next to it.
+direction:
+  main: long_short
+  variants: [long_flat]
+
+# ADR 0012. Costs, in basis points one-way per unit of position change.
+costs:
+  gate_flat_bps: 2.0
+  tiered_sensitivity:
+    approval_file: configs/cost_tiers.yaml   # tiers are used only once the owner approves the table into it
+    rank_by: median_dollar_volume     # thirds of the universe, by rule
+    tier_bps: [1.0, 2.0, 5.0]         # most liquid third, middle third, thinnest third
+    calibration: median_quoted_half_spread
+    calibration_window_sessions: 60
+  flag_hard_to_borrow: true
+
+# ADR 0013. Signal after the close of t, traded at the open of t+1; loss and every
+# backtest use open-to-open returns (open t+1 -> open t+2).
+execution:
+  signal_at: close_t
+  trade_at: open_t_plus_1
+  returns: open_to_open
+
+# ADR 0014. Nested feature sets, causal (data up to the close of t), scalers fitted on past
+# data only. Adoption: a larger set needs a higher validation net Sharpe in at least
+# min_fold_wins of n_folds folds; ties go to the simpler set; F also has to beat P.
+# Every set evaluated counts in the trial counter.
+features:
+  vol_norm_ewm_span_days: 60
+  vol_norm_return_horizons_days: [1, 21, 63, 126, 252]
+  macd_pairs_days: [[8, 24], [16, 48], [32, 96]]
+  realised_vol_windows_days: [20, 60]
+  range_lookback_days: 252
+  donchian_windows_days: [20, 55, 120]
+  short_return_days: 5
+  relative_volume_days: 20
+  xs_momentum_horizon_days: 252
+  market_ticker: SPY
+  market_vol_days: 20
+  market_corr_days: 60
+  swing_lookback_days: 126
+  fibonacci_levels: [0.236, 0.382, 0.5, 0.618]
+  placebo_levels: [0.30, 0.45, 0.70]
+  sets:
+    A: {extends: null, groups: [vol_norm_returns, macd, realised_vol]}
+    B: {extends: A, groups: [range_distance, donchian_position, short_return, relative_volume]}
+    C: {extends: B, groups: [xs_momentum_rank, market_vol, market_corr]}
+    F: {extends: best_of_ABC, groups: [swing, retracement_levels]}
+    P: {extends: best_of_ABC, groups: [swing, placebo_levels]}
+  adoption:
+    metric: validation_net_sharpe
+    n_folds: 3
+    min_fold_wins: 2
+    ties_go_to: simpler
+    f_must_beat_p: true
+    every_set_is_a_trial: true
+  excluded_indicators: [rsi, bollinger_bands, moving_average_crosses, adx, ichimoku, candlestick_patterns]
+
+# ADR 0015. Models, all trained on the same development data with identical folds; the
+# holdout is never loaded. Final ensemble: equal-weight average of the positions of the
+# top 2 to 3 models by validation net Sharpe, each averaged over several seeds.
+models:
+  candidates: [baselines, lstm, momentum_transformer, cross_sectional_net, kronos_small]
+  identical_folds: true
+  ensemble:
+    method: equal_weight_positions
+    rank_by: validation_net_sharpe
+    top_k_min: 2
+    top_k_max: 3
+    seeds_per_model: 5
+
+# ADR 0016. Kronos (small, frozen weights): features or zero-shot forecast fed into the same
+# position head and loss. Every result carries the contamination label. It may join the
+# ensemble only if it clearly beats the others on validation, and then runs in shadow mode
+# (no weight) in paper trading until it earns weight on new data.
+kronos:
+  variant: small
+  frozen: true
+  modes: [features, zero_shot_forecast]
+  result_label: "possible pretraining contamination"
+  report_pretraining_data_cutoff: true
+  ensemble_entry: beats_every_other_candidate_in_every_fold   # "clearly beats", made mechanical
+  paper_trading: shadow_until_earned_on_new_data
