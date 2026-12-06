@@ -8,10 +8,13 @@
     atu2 backtest             baselines on development data (bars before the holdout), cost sweep, registry
     atu2 evaluate --run ID    placebo and gate PASS/FAIL for a saved run
     atu2 report --run ID      one-page report (Markdown + HTML); --compare ID checks two runs are identical
+    atu2 kronos-cache         frozen Kronos-small embeddings and forecasts on development data (ADR 0019)
+    atu2 train --phase N      pre-registered M5a phase N on the validation folds (docs/experiment_plan.md)
 
 Keys are read from the environment only (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the
 aliases ALPACA_API_KEY / ALPACA_API_SECRET). Nothing printed or logged contains a key.
-Exit codes: 0 ok, 1 data problems found, 2 setup error (config, keys, empty cache).
+Exit codes: 0 ok, 1 data problems found, 2 setup error (config, keys, empty cache),
+3 implausible net Sharpe (treated as a bug), 4 trial cap reached.
 """
 
 import argparse
@@ -22,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 import pandas as pd
+import torch
 
 from atu2.backtest.engine import with_flat_cost
 from atu2.core.calendars import trading_days
@@ -36,7 +40,9 @@ from atu2.core.errors import (
     SourceUnavailableError,
 )
 from atu2.core.logging import configure_logging, get_logger, new_run_id
+from atu2.core.plan import load_plan, plan_hash
 from atu2.core.protocol import Protocol, load_protocol, protocol_hash
+from atu2.core.types import PriceFrame
 from atu2.data.alpaca_client import AlpacaDailyClient, last_complete_session
 from atu2.data.cache import BarCache, update_ticker
 from atu2.data.cross_check import DailyPriceSource, StooqSource, cross_check
@@ -47,6 +53,7 @@ from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
 from atu2.datasets.loader import load_development
 from atu2.evaluation.report import render
+from atu2.experiments import m5a
 from atu2.experiments.registry import Registry
 from atu2.experiments.runner import (
     ExperimentConfig,
@@ -58,6 +65,7 @@ from atu2.experiments.runner import (
     save_run,
     series_key,
 )
+from atu2.models.kronos import CONTAMINATION_LABEL, compute_kronos_outputs, load_kronos
 
 DEFAULT_DATA_CONFIG = "configs/data.yaml"
 DEFAULT_UNIVERSE = "configs/universe.yaml"
@@ -69,7 +77,11 @@ DEFAULT_GATE_RECORD = "configs/gate.sha256"
 DEFAULT_PROTOCOL = "configs/protocol.yaml"
 DEFAULT_PROTOCOL_RECORD = "configs/protocol.sha256"
 DEFAULT_RUNS = "runs"
+DEFAULT_PLAN = "configs/experiment_plan.yaml"
+DEFAULT_PLAN_RECORD = "configs/experiment_plan.sha256"
+DEFAULT_KRONOS_CACHE = "data/kronos/kronos_small.npz"
 EXIT_IMPLAUSIBLE = 3
+EXIT_TRIAL_CAP = 4
 
 log = get_logger("cli")
 
@@ -539,6 +551,112 @@ def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
     return 0
 
 
+def _development_prices(args: argparse.Namespace, cfg: DataConfig, exp: ExperimentConfig) -> PriceFrame | None:
+    """The confirmed universe's development bars (before the holdout), validated; None after a STOP."""
+    _, _, protocol = _frozen(args)
+    guard = HoldoutGuard.from_protocol(protocol.holdout)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = args.tickers or (cache.tickers() if args.all_cached else None)
+    if not tickers:
+        universe = load_universe(args.universe, args.universe_record)
+        if universe.status != "confirmed":
+            _out("ERROR: the universe is not confirmed: pass --tickers or --all-cached")
+            return None
+        tickers = list(universe.confirmed)
+    try:
+        dev = load_development(cache, tickers, guard, cfg.validation, exp.warm_up_days)
+    except DataError as e:
+        _out(f"STOP: {e}")
+        return None
+    if dev.prices.dates[-1] >= guard.start:  # defence in depth: the loader already filters
+        raise ConfigError("development prices reach the holdout")
+    return dev.prices
+
+
+def cmd_kronos_cache(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Computes the frozen Kronos outputs for every development (date, asset) and saves them."""
+    plan = load_plan(args.plan, args.plan_record)
+    exp = load_experiment(args.config)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    torch.set_num_threads(args.threads)
+    k = plan.kronos
+    tok, model = load_kronos(
+        args.kronos_code,
+        Path(args.kronos_weights) / "Kronos-Tokenizer-base",
+        Path(args.kronos_weights) / "Kronos-small",
+    )
+    meta = {
+        "plan_hash": plan_hash(args.plan),
+        "data_hash": prices.data_hash,
+        "context_days": k.context_days,
+        "model_revision": k.model_revision,
+        "tokenizer_revision": k.tokenizer_revision,
+        "code_commit": k.code_commit,
+        "threads": args.threads,
+    }
+    _out(f"kronos: {len(prices.tickers)} assets, {prices.dates[0].date()} -> {prices.dates[-1].date()}")
+
+    def progress(done: int, total: int) -> None:
+        if done == total or done % (args.batch_size * 20) == 0:
+            _out(f"  {done}/{total} windows")
+
+    out = compute_kronos_outputs(
+        prices,
+        tok,
+        model,
+        context_days=k.context_days,
+        clip=k.clip,
+        batch_size=args.batch_size,
+        meta=meta,
+        progress=progress,
+    )
+    out.save(args.out)
+    _out(f"written: {args.out} ({CONTAMINATION_LABEL})")
+    return 0
+
+
+def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Runs one pre-registered M5a phase on the validation folds (docs/experiment_plan.md)."""
+    plan = load_plan(args.plan, args.plan_record)
+    exp = load_experiment(args.config)
+    gate, _, protocol = _frozen(args)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    ctx = m5a.Context(
+        plan=plan,
+        plan_hash=plan_hash(args.plan),
+        protocol=protocol,
+        prices=prices,
+        baselines=exp.baselines,
+        central_bps=gate.central_cost_bps,
+        cost_levels=tuple(gate.reported_cost_levels_bps),
+        guard=HoldoutGuard.from_protocol(protocol.holdout),
+        out=Path(args.runs_dir) / "m5a",
+        registry=Registry(Path(args.runs_dir) / "registry.jsonl"),
+        kronos_path=Path(args.kronos_cache),
+        workers=args.workers,
+        say=_out,
+    )
+    _out(
+        f"phase {args.phase}: {len(prices.tickers)} assets, development data to {prices.dates[-1].date()}; "
+        f"trials in registry before: {ctx.registry.trial_count()} (cap {plan.trials.cap})"
+    )
+    phase = {1: m5a.phase1, 2: m5a.phase2, 3: m5a.phase3}[args.phase]
+    try:
+        phase(ctx)
+    except m5a.ImplausibleResultError as e:
+        _out(f"STOP: {e}")
+        return EXIT_IMPLAUSIBLE
+    except m5a.TrialCapError as e:
+        _out(f"STOP: {e}")
+        return EXIT_TRIAL_CAP
+    _out(f"phase {args.phase} done; trials in registry: {ctx.registry.trial_count()}; results in {ctx.out}")
+    return 0
+
+
 # ----------------------------------------------------------------- parser
 def build_parser() -> argparse.ArgumentParser:
     """Builds the argparse tree for every command."""
@@ -587,7 +705,39 @@ def build_parser() -> argparse.ArgumentParser:
         if name == "report":
             p.add_argument("--compare", help="another run id: exit 0 only if both runs have identical metrics")
         p.set_defaults(func=func)
+    _add_model_commands(sub)
     return parser
+
+
+def _add_model_commands(sub: Any) -> None:
+    """kronos-cache and train (M4/M5a)."""
+    p = sub.add_parser("kronos-cache", help="frozen Kronos-small outputs on development data")
+    _common(p)
+    _dev_args(p)
+    p.add_argument("--kronos-code", default="data/external/kronos", help="pinned Kronos code checkout")
+    p.add_argument("--kronos-weights", default="data/external/hf", help="folder with the pinned weights")
+    p.add_argument("--out", default=DEFAULT_KRONOS_CACHE, help="output .npz")
+    p.add_argument("--batch-size", type=int, default=256)
+    p.add_argument("--threads", type=int, default=16)
+    p.set_defaults(func=cmd_kronos_cache)
+    p = sub.add_parser("train", help="run one pre-registered M5a phase on the validation folds")
+    _common(p)
+    _dev_args(p)
+    p.add_argument("--phase", type=int, choices=[1, 2, 3], required=True)
+    p.add_argument("--kronos-cache", default=DEFAULT_KRONOS_CACHE, help="output of `atu2 kronos-cache`")
+    p.add_argument("--workers", type=int, default=4, help="parallel training processes")
+    p.set_defaults(func=cmd_train)
+
+
+def _dev_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--config", default=DEFAULT_EXPERIMENT, help="experiment config (feed, warm-up, costs)")
+    p.add_argument("--plan", default=DEFAULT_PLAN, help="frozen experiment plan")
+    p.add_argument("--plan-record", default=DEFAULT_PLAN_RECORD, help="recorded plan hash")
+    p.add_argument("--data-dir", help="cache root (default: data.yaml download.data_dir)")
+    p.add_argument("--tickers", nargs="+", help="assets (default: the confirmed universe)")
+    p.add_argument("--universe", default=DEFAULT_UNIVERSE, help="path to configs/universe.yaml")
+    p.add_argument("--universe-record", default="configs/universe.sha256", help="recorded universe hash")
+    p.add_argument("--all-cached", action="store_true", help="every cached ticker (synthetic samples)")
 
 
 def _common(p: argparse.ArgumentParser) -> None:
