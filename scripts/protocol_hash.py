@@ -3,6 +3,7 @@
 Frozen files (each with a <name>.sha256 record next to it):
 - configs/protocol.yaml   the owner's research decisions (ADRs 0010-0016)
 - configs/universe.yaml   the confirmed universe (ADR 0005)
+- configs/experiment_plan.yaml  the pre-registered M4/M5a plan, with docs/experiment_plan.md
 (configs/gate.yaml has its own script, scripts/gate_hash.py.)
 
 python scripts/protocol_hash.py                     # print hashes, exit 1 if any differs from its record
@@ -18,12 +19,14 @@ from typing import Any
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 
+from atu2.core.plan import load_plan, plan_hash  # noqa: E402
 from atu2.core.protocol import load_protocol, protocol_hash  # noqa: E402
 from atu2.data.settings import load_universe, universe_hash  # noqa: E402
 
 FROZEN: dict[str, tuple[Callable[[Path], Any], Callable[[Path], str]]] = {
     "protocol": (load_protocol, protocol_hash),
     "universe": (load_universe, universe_hash),
+    "experiment_plan": (load_plan, plan_hash),
 }
 
 
