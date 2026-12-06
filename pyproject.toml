@@ -13,6 +13,7 @@ dependencies = [
     "pandas>=2.1",
     "pyyaml>=6.0",
     "pyarrow>=15",
+    "torch>=2.4",  # CPU build is enough (ADR 0019); CI installs it from the PyTorch CPU index
 ]
 
 [project.scripts]
@@ -29,6 +30,13 @@ dev = [
     "pandas-stubs",
     "detect-secrets>=1.5",
     "pre-commit>=3.7",
+]
+
+# Only `atu2 kronos-cache` needs these (Kronos code and weights live in data/external/, ADR 0019).
+kronos = [
+    "einops==0.8.1",
+    "huggingface_hub>=0.33",
+    "safetensors>=0.4",
 ]
 
 [tool.setuptools.packages.find]

@@ -33,11 +33,11 @@ import pandas as pd
 from atu2.core.metrics import TRADING_DAYS_PER_YEAR
 from atu2.core.types import PriceFrame
 from atu2.data.returns import daily_returns
+from atu2.features.macd import macd_response
 
 BaselineName = Literal["tsmom", "macd", "long_only", "equal_vol"]
 BASELINES: tuple[BaselineName, ...] = ("tsmom", "macd", "long_only", "equal_vol")
 Direction = Literal["long_short", "long_flat"]
-MACD_RESPONSE_NORM = 0.89  # Baz et al.: makes the response's maximum about 1
 
 
 @dataclass(frozen=True)
@@ -74,21 +74,13 @@ def ewm_volatility(prices: PriceFrame, span_days: int) -> pd.DataFrame:
     return vol
 
 
-def _halflife(n: int) -> float:
-    return float(np.log(0.5) / np.log(1.0 - 1.0 / n))
-
-
 def macd_signal(
     adj_close: pd.DataFrame, pairs: tuple[tuple[int, int], ...], price_std: int, signal_std: int
 ) -> pd.DataFrame:
-    """Baz et al. combined MACD response in about [-1, 1] (see module docstring)."""
+    """Baz et al. combined MACD response in about [-1, 1]: the mean of the pair responses."""
     total = pd.DataFrame(0.0, index=adj_close.index, columns=adj_close.columns)
     for fast, slow in pairs:
-        m_fast = adj_close.ewm(halflife=_halflife(fast), min_periods=slow).mean()
-        m_slow = adj_close.ewm(halflife=_halflife(slow), min_periods=slow).mean()
-        q = (m_fast - m_slow) / adj_close.rolling(price_std, min_periods=price_std).std()
-        y = q / q.rolling(signal_std, min_periods=signal_std).std()
-        total = total + y * np.exp(-(y**2) / 4.0) / MACD_RESPONSE_NORM
+        total = total + macd_response(adj_close, fast, slow, price_std, signal_std)
     return total / len(pairs)
 
 
@@ -132,16 +124,33 @@ def baseline_weights(
     z = signal(name, prices, s, scale)
     if direction == "long_flat":
         z = z.clip(lower=0.0)
+    if name == "long_only":
+        tradable = prices.tradable
+        n = tradable.sum(axis=1).replace(0, np.nan)
+        w = z.where(tradable).div(n, axis=0)
+        return _finish(w, tradable, s.max_gross_exposure if capped else None)
+    return positions_to_weights(z, prices, s, capped=capped, vol_span=_days(s.vol_ewm_span_days, scale))
+
+
+def positions_to_weights(
+    z: pd.DataFrame, prices: PriceFrame, s: BaselineSettings, *, capped: bool = True, vol_span: int | None = None
+) -> pd.DataFrame:
+    """
+    Vol-scaled weights of positions z in [-1, 1] (dates x assets, NaN = undefined):
+    w = z min(sigma_tgt / sigma, max_vol_scale) / N_t, then the gross cap. Used by the baselines
+    and by every trained model, so both are weighted identically.
+    """
     tradable = prices.tradable
     n = tradable.sum(axis=1).replace(0, np.nan)
-    if name == "long_only":
-        w = z.where(tradable).div(n, axis=0)
-    else:
-        vol = ewm_volatility(prices, _days(s.vol_ewm_span_days, scale))
-        lev = (s.vol_target_annual / vol).clip(upper=s.max_vol_scale)
-        w = (z * lev).where(tradable).div(n, axis=0)
+    vol = ewm_volatility(prices, vol_span or s.vol_ewm_span_days)
+    lev = (s.vol_target_annual / vol).clip(upper=s.max_vol_scale)
+    w = (z * lev).where(tradable).div(n, axis=0)
+    return _finish(w, tradable, s.max_gross_exposure if capped else None)
+
+
+def _finish(w: pd.DataFrame, tradable: pd.DataFrame, cap: float | None) -> pd.DataFrame:
     # an asset that is tradable but whose signal is still undefined stays flat; before any
     # asset has a defined weight the row is NaN (warm-up, dropped by the engine)
     any_defined = np.broadcast_to(w.notna().any(axis=1).to_numpy()[:, None], w.shape)
     w = w.fillna(0.0).where(any_defined).where(tradable)
-    return cap_gross_exposure(w, s.max_gross_exposure) if capped else w
+    return cap_gross_exposure(w, cap) if cap is not None else w
