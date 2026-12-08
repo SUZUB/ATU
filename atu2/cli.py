@@ -18,6 +18,7 @@ Exit codes: 0 ok, 1 data problems found, 2 setup error (config, keys, empty cach
 """
 
 import argparse
+import dataclasses
 import json
 import sys
 from collections.abc import Sequence
@@ -28,6 +29,7 @@ import pandas as pd
 import torch
 
 from atu2.backtest.engine import with_flat_cost
+from atu2.core import paths
 from atu2.core.calendars import trading_days
 from atu2.core.config import GateConfig, gate_hash, load_gate
 from atu2.core.credentials import AlpacaCredentials, alpaca_credentials
@@ -76,10 +78,8 @@ DEFAULT_GATE = "configs/gate.yaml"
 DEFAULT_GATE_RECORD = "configs/gate.sha256"
 DEFAULT_PROTOCOL = "configs/protocol.yaml"
 DEFAULT_PROTOCOL_RECORD = "configs/protocol.sha256"
-DEFAULT_RUNS = "runs"
 DEFAULT_PLAN = "configs/experiment_plan.yaml"
 DEFAULT_PLAN_RECORD = "configs/experiment_plan.sha256"
-DEFAULT_KRONOS_CACHE = "data/kronos/kronos_small.npz"
 EXIT_IMPLAUSIBLE = 3
 EXIT_TRIAL_CAP = 4
 
@@ -115,6 +115,14 @@ def make_quote_client(cfg: DataConfig, creds: AlpacaCredentials) -> AlpacaQuoteC
 
 
 # ----------------------------------------------------------------- helpers
+def with_env_paths(cfg: DataConfig) -> DataConfig:
+    """The data config with ATU2_DATA_DIR (when set) as the cache root (atu2.core.paths)."""
+    root = paths.data_dir(cfg.download.data_dir)
+    if root == cfg.download.data_dir:
+        return cfg
+    return dataclasses.replace(cfg, download=dataclasses.replace(cfg.download, data_dir=root))
+
+
 def _out(text: str = "") -> None:
     sys.stdout.write(text + "\n")
 
@@ -722,9 +730,9 @@ def _add_model_commands(sub: Any) -> None:
     p = sub.add_parser("kronos-cache", help="frozen Kronos-small outputs on development data")
     _common(p)
     _dev_args(p)
-    p.add_argument("--kronos-code", default="data/external/kronos", help="pinned Kronos code checkout")
-    p.add_argument("--kronos-weights", default="data/external/hf", help="folder with the pinned weights")
-    p.add_argument("--out", default=DEFAULT_KRONOS_CACHE, help="output .npz")
+    p.add_argument("--kronos-code", default=paths.kronos_code(), help="pinned Kronos code checkout")
+    p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="folder with the pinned weights")
+    p.add_argument("--out", default=paths.kronos_cache(), help="output .npz")
     p.add_argument("--batch-size", type=int, default=256)
     p.add_argument("--threads", type=int, default=16)
     p.set_defaults(func=cmd_kronos_cache)
@@ -734,9 +742,9 @@ def _add_model_commands(sub: Any) -> None:
     p.add_argument(
         "--phase", type=int, choices=[0, 1, 2, 3], required=True, help="1-3 run a phase; 0 writes the report"
     )
-    p.add_argument("--kronos-cache", default=DEFAULT_KRONOS_CACHE, help="output of `atu2 kronos-cache`")
-    p.add_argument("--kronos-code", default="data/external/kronos", help="pinned Kronos code (leakage re-checks)")
-    p.add_argument("--kronos-weights", default="data/external/hf", help="pinned Kronos weights (leakage re-checks)")
+    p.add_argument("--kronos-cache", default=paths.kronos_cache(), help="output of `atu2 kronos-cache`")
+    p.add_argument("--kronos-code", default=paths.kronos_code(), help="pinned Kronos code (leakage re-checks)")
+    p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="pinned Kronos weights (leakage re-checks)")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
     p.set_defaults(func=cmd_train)
 
@@ -758,7 +766,7 @@ def _common(p: argparse.ArgumentParser) -> None:
     p.add_argument("--gate-record", default=DEFAULT_GATE_RECORD, help="recorded gate hash")
     p.add_argument("--protocol", default=DEFAULT_PROTOCOL, help="frozen protocol config")
     p.add_argument("--protocol-record", default=DEFAULT_PROTOCOL_RECORD, help="recorded protocol hash")
-    p.add_argument("--runs-dir", default=DEFAULT_RUNS, help="run folders and registry.jsonl")
+    p.add_argument("--runs-dir", default=paths.runs_dir(), help="run folders and registry.jsonl (env ATU2_RUNS_DIR)")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -766,7 +774,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     configure_logging(new_run_id())
     try:
-        cfg = load_data_config(args.data_config)
+        cfg = with_env_paths(load_data_config(args.data_config))
         code: int = args.func(args, cfg)
     except (ConfigError, FileNotFoundError) as e:
         _out(f"ERROR: {e}")
