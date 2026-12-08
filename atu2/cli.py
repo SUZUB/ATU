@@ -10,6 +10,11 @@
     atu2 report --run ID      one-page report (Markdown + HTML); --compare ID checks two runs are identical
     atu2 kronos-cache         frozen Kronos-small embeddings and forecasts on development data (ADR 0019)
     atu2 train --phase N      pre-registered M5a phase N on the validation folds (docs/experiment_plan.md)
+    atu2 export-dev-bundle    development-only data, Kronos cache, frozen configs and code for cloud runs (ADR 0021)
+    atu2 export-completed-jobs  finished M5a jobs, so cloud runs skip them
+    atu2 cloud-train          train the missing jobs of some configurations within a time budget (no registry)
+    atu2 merge-cloud-results  verify cloud outputs (hashes, duplicates, trial cap); --apply merges them
+    atu2 cloud-drift          one job retrained elsewhere against the local result
 
 Keys are read from the environment only (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the
 aliases ALPACA_API_KEY / ALPACA_API_SECRET). Nothing printed or logged contains a key.
@@ -55,8 +60,8 @@ from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
 from atu2.datasets.loader import load_development
 from atu2.evaluation.report import render
-from atu2.experiments import m5a
-from atu2.experiments.registry import Registry
+from atu2.experiments import cloud, m5a
+from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
     ExperimentConfig,
     evaluate_run,
@@ -625,15 +630,12 @@ def cmd_kronos_cache(args: argparse.Namespace, cfg: DataConfig) -> int:
     return 0
 
 
-def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
-    """Runs one pre-registered M5a phase on the validation folds (docs/experiment_plan.md)."""
+def _m5a_context(args: argparse.Namespace, prices: PriceFrame) -> m5a.Context:
+    """The M5a context from the frozen configs, the development prices and the run folder."""
     plan = load_plan(args.plan, args.plan_record)
     exp = load_experiment(args.config)
     gate, _, protocol = _frozen(args)
-    prices = _development_prices(args, cfg, exp)
-    if prices is None:
-        return 1
-    ctx = m5a.Context(
+    return m5a.Context(
         plan=plan,
         plan_hash=plan_hash(args.plan),
         protocol=protocol,
@@ -645,11 +647,21 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
         out=Path(args.runs_dir) / "m5a",
         registry=Registry(Path(args.runs_dir) / "registry.jsonl"),
         kronos_path=Path(args.kronos_cache),
-        workers=args.workers,
+        workers=getattr(args, "workers", 1),
         say=_out,
         kronos_code=Path(args.kronos_code),
         kronos_weights=Path(args.kronos_weights),
     )
+
+
+def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Runs one pre-registered M5a phase on the validation folds (docs/experiment_plan.md)."""
+    plan = load_plan(args.plan, args.plan_record)
+    exp = load_experiment(args.config)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    ctx = _m5a_context(args, prices)
     _out(
         f"phase {args.phase}: {len(prices.tickers)} assets, development data to {prices.dates[-1].date()}; "
         f"trials in registry before: {ctx.registry.trial_count()} (cap {plan.trials.cap})"
@@ -670,6 +682,161 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
         _out(f"STOP: {e}")
         return EXIT_TRIAL_CAP
     _out(f"phase {args.phase} done; trials in registry: {ctx.registry.trial_count()}; results in {ctx.out}")
+    return 0
+
+
+# ----------------------------------------------------------------- cloud (ADR 0021)
+def _frozen_hashes(args: argparse.Namespace) -> dict[str, str]:
+    """Content hashes of the gate, protocol and plan in use (their records are checked when they are loaded)."""
+    _frozen(args)
+    load_plan(args.plan, args.plan_record)
+    return {"gate": gate_hash(args.gate), "protocol": protocol_hash(args.protocol), "plan": plan_hash(args.plan)}
+
+
+def cmd_export_dev_bundle(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Writes the development-only bundle for cloud training (no holdout row) and checks it reloads identically."""
+    load_plan(args.plan, args.plan_record)
+    exp = load_experiment(args.config)
+    _, _, protocol = _frozen(args)
+    guard = HoldoutGuard.from_protocol(protocol.holdout)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    kronos = Path(args.kronos_cache) if Path(args.kronos_cache).exists() else None
+    if kronos is None:
+        _out(f"note: no Kronos cache at {args.kronos_cache}; Kronos configurations cannot run from this bundle")
+    out = Path(args.out)
+    try:
+        manifest = cloud.export_dev_bundle(
+            out,
+            Path(args.repo),
+            cache,
+            list(prices.tickers),
+            guard,
+            kronos_cache=kronos,
+            data_hash=prices.data_hash,
+            git_sha=git_sha(args.repo),
+        )
+    except cloud.BundleError as e:
+        _out(f"STOP: {e}")
+        return 1
+    again = load_development(
+        BarCache(out / "data" / "raw" / exp.feed, exp.feed),
+        list(prices.tickers),
+        guard,
+        cfg.validation,
+        exp.warm_up_days,
+    )
+    if again.prices.data_hash != prices.data_hash:
+        _out("STOP: the bundle does not reload to the same development data")
+        return 1
+    _out(
+        f"dev bundle: {out} ({len(manifest['files'])} files); bars to {manifest['last_date']} "
+        f"(holdout from {manifest['holdout_start']} not included); data hash {prices.data_hash[:12]}; "
+        f"frozen hashes: " + ", ".join(f"{k} {v[:8]}" for k, v in manifest["frozen"].items())
+    )
+    _out("nothing was uploaded")
+    return 0
+
+
+def cmd_export_completed_jobs(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Packages finished M5a jobs (checkpoints, results, logs) so cloud runs skip them."""
+    _, _, protocol = _frozen(args)
+    runs = Path(args.runs_dir)
+    try:
+        manifest = cloud.export_completed_jobs(
+            runs / "m5a", runs, Path(args.out), protocol.holdout.start_date, args.configs
+        )
+    except cloud.BundleError as e:
+        _out(f"STOP: {e}")
+        return 1
+    _out(
+        f"completed jobs: {len(manifest['jobs'])} in {args.out} ({len(manifest['files'])} files); nothing was uploaded"
+    )
+    return 0
+
+
+def cmd_cloud_train(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Trains the missing jobs of the given configurations within a time budget (no registry writes)."""
+    manifest: dict[str, Any] = {}
+    if args.bundle:
+        try:
+            manifest = cloud.verify_bundle(Path(args.bundle))
+        except cloud.BundleError as e:
+            _out(f"STOP: {e}")
+            return 2
+    exp = load_experiment(args.config)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    if manifest and prices.data_hash != manifest["data_hash"]:
+        _out("STOP: development data hash differs from the bundle manifest")
+        return 2
+    ctx = _m5a_context(args, prices)
+    frozen = _frozen_hashes(args)
+    prov = cloud.provenance(prices.data_hash, frozen, str(manifest.get("git_sha", git_sha(args.repo))))
+    run = cloud.run_cloud_jobs(
+        ctx,
+        args.configs,
+        prov=prov,
+        budget_seconds=args.budget_hours * 3600,
+        first_estimate_seconds=args.first_job_minutes * 60,
+        seeds=args.seeds,
+        folds=args.folds,
+    )
+    _out(
+        f"cloud run: {len(run.done)} done, {len(run.skipped)} skipped (already done), "
+        f"{len(run.not_started)} not started (time budget), {len(run.failed)} failed; outputs in {ctx.out}"
+    )
+    return 1 if run.failed else 0
+
+
+def cmd_merge_cloud_results(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Verifies cloud outputs and (with --apply) merges their checkpoints into the local runs folder."""
+    exp = load_experiment(args.config)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    ctx = _m5a_context(args, prices)
+    try:
+        local = _frozen_hashes(args)
+        plan = cloud.merge_plan(ctx, [Path(s) for s in args.sources], local)
+    except cloud.BundleError as e:
+        _out(f"STOP: {e}")
+        return 1
+    except m5a.TrialCapError as e:
+        _out(f"STOP: {e}")
+        return EXIT_TRIAL_CAP
+    _out(
+        f"merge: {len(plan.copies)} new jobs, {len(plan.already)} already here (identical), "
+        f"{len(plan.failed)} failed cloud jobs; trials {plan.trials_before} -> {plan.trials_after} "
+        f"(cap {ctx.plan.trials.cap}; seeds are not trials)"
+    )
+    for key, jobs in plan.missing.items():
+        _out(f"  {key}: {len(jobs)} jobs still missing: {', '.join(jobs[:6])}{' ...' if len(jobs) > 6 else ''}")
+    if not args.apply:
+        _out("dry run: nothing copied; add --apply to merge")
+        return 0
+    cloud.apply_merge(ctx, plan)
+    _out(f"merged into {ctx.out}; next: atu2 train --phase 2 --runs-dir {args.runs_dir} (rebuilds from checkpoints)")
+    return 0
+
+
+def cmd_cloud_drift(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Compares one job retrained in the cloud with the local result."""
+    exp = load_experiment(args.config)
+    prices = _development_prices(args, cfg, exp)
+    if prices is None:
+        return 1
+    ctx = _m5a_context(args, prices)
+    job = cloud.JobId(args.job_config, args.seed, args.fold)
+    result = cloud.drift(ctx, job, Path(args.cloud_m5a))
+    path = ctx.out / "drift" / f"{args.job_config}-seed{args.seed}-{args.fold}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(result, indent=1, default=str), encoding="utf-8")
+    _out(json.dumps({k: v for k, v in result.items() if k != "cloud_provenance"}, indent=1, default=str))
+    _out(f"written: {path}")
     return 0
 
 
@@ -722,6 +889,7 @@ def build_parser() -> argparse.ArgumentParser:
             p.add_argument("--compare", help="another run id: exit 0 only if both runs have identical metrics")
         p.set_defaults(func=func)
     _add_model_commands(sub)
+    _add_cloud_commands(sub)
     return parser
 
 
@@ -747,6 +915,59 @@ def _add_model_commands(sub: Any) -> None:
     p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="pinned Kronos weights (leakage re-checks)")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
     p.set_defaults(func=cmd_train)
+
+
+def _kronos_args(p: argparse.ArgumentParser) -> None:
+    p.add_argument("--kronos-cache", default=paths.kronos_cache(), help="output of `atu2 kronos-cache`")
+    p.add_argument("--kronos-code", default=paths.kronos_code(), help="pinned Kronos code (leakage re-checks)")
+    p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="pinned Kronos weights (leakage re-checks)")
+
+
+def _add_cloud_commands(sub: Any) -> None:
+    """Cloud training support (ADR 0021): export, cloud-train, merge, drift."""
+    p = sub.add_parser(
+        "export-dev-bundle", help="development-only data, Kronos cache, frozen configs, code (no upload)"
+    )
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("--out", required=True, help="empty local folder")
+    p.add_argument("--repo", default=".", help="repository root (configs, code, lock file)")
+    p.set_defaults(func=cmd_export_dev_bundle)
+    p = sub.add_parser("export-completed-jobs", help="finished M5a jobs so cloud runs skip them (no upload)")
+    _common(p)
+    p.add_argument("--out", required=True, help="empty local folder")
+    p.add_argument("--configs", nargs="+", help="configuration keys, e.g. momentum_transformer-l-A (default: all)")
+    p.set_defaults(func=cmd_export_completed_jobs)
+    p = sub.add_parser("cloud-train", help="train missing jobs of some configurations within a time budget")
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("--configs", nargs="+", required=True, help="configuration keys, e.g. cross_sectional_net-s-A")
+    p.add_argument("--seeds", nargs="+", type=int, help="subset of the plan's seeds")
+    p.add_argument("--folds", nargs="+", help="subset of the folds, e.g. V1")
+    p.add_argument("--budget-hours", type=float, default=11.0, help="start no job that might end after this")
+    p.add_argument("--first-job-minutes", type=float, default=60.0, help="job length assumed before one has ended")
+    p.add_argument("--workers", type=int, default=1, help="parallel jobs (each uses the plan's torch_threads)")
+    p.add_argument("--bundle", help="dev bundle folder to verify first (manifest, hashes, holdout scan)")
+    p.add_argument("--repo", default=".", help="repository root (git sha when not run from a bundle)")
+    p.set_defaults(func=cmd_cloud_train)
+    p = sub.add_parser("merge-cloud-results", help="verify cloud outputs and merge them into the local runs folder")
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("sources", nargs="+", help="downloaded kernel output folders")
+    p.add_argument("--apply", action="store_true", help="copy the checkpoints (default: dry run)")
+    p.set_defaults(func=cmd_merge_cloud_results)
+    p = sub.add_parser("cloud-drift", help="one job retrained in the cloud against the local result")
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("--cloud-m5a", required=True, help="the cloud output's runs/m5a folder")
+    p.add_argument("--job-config", required=True, help="configuration key, e.g. lstm-m-A")
+    p.add_argument("--seed", type=int, required=True)
+    p.add_argument("--fold", required=True)
+    p.set_defaults(func=cmd_cloud_drift)
 
 
 def _dev_args(p: argparse.ArgumentParser) -> None:
