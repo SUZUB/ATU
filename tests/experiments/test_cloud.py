@@ -210,7 +210,8 @@ def test_merge_refuses_duplicates_changed_frozen_configs_and_the_trial_cap(tmp_p
     # a checkpoint that does not match its record is refused
     tampered = tmp_path / "tampered"
     shutil.copytree(tmp_path / "kernel", tampered)
-    next(tampered.rglob("V1.pt")).write_bytes(b"not a checkpoint")
+    rec_of_job = next(tampered.rglob("*.job.json"))  # a checkpoint the merge reads (it has a cloud record)
+    rec_of_job.with_name(rec_of_job.name.replace(".job.json", ".pt")).write_bytes(b"not a checkpoint")
     assert main(["merge-cloud-results", str(tampered), *s["plain"]]) == 1
     # the trial cap: with a cap at the current count, two new trials are refused
     args = cli.build_parser().parse_args(["merge-cloud-results", "x", *s["plain"]])
