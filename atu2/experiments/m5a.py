@@ -220,7 +220,13 @@ def run_job(job: Job) -> dict[str, Any]:
     data = TrainData(x, usable, job.lev, job.ret, job.bench)
     lp = job.plan.loss
     lw = LossWeights(
-        lp.cost_bps / 1e4, lp.borrow_bps_per_year / 1e4, lp.turnover_penalty, lp.corr_penalty, lp.max_gross_exposure
+        lp.cost_bps / 1e4,
+        lp.borrow_bps_per_year / 1e4,
+        lp.turnover_penalty,
+        lp.corr_penalty,
+        lp.max_gross_exposure,
+        cost_scale=lp.train_cost_scale,
+        softmin_weight=lp.softmin_window_weight,
     )
     setting = job.plan.models[job.cand.model][job.cand.setting]
     window = job.plan.training.window_days
