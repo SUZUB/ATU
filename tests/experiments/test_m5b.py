@@ -138,3 +138,23 @@ def test_holdout_evaluation_stops_on_missing_checkpoints(phase3_done, tmp_path, 
     assert _final(root, args) == 1
     assert f"{member}/seed_2/V3" in capsys.readouterr().out
     assert not (root / "runs" / "m5b").exists()
+
+
+def test_paper_dry_run_with_the_frozen_ensemble_after_a_passed_gate(phase3_done, tmp_path, capsys, monkeypatch):
+    """The ensemble signal from saved checkpoints only (no training), in a dry run without network."""
+    src = phase3_done["root"]
+    root = tmp_path / "w"
+    shutil.copytree(src, root)
+    args = [a.replace(str(src), str(root)) for a in phase3_done["args"]][:-2]
+    (root / "holdout_unlock.txt").write_text("owner unlock (test only)\n", encoding="utf-8")
+    (root / "runs" / "m5b").mkdir(parents=True)
+    (root / "runs" / "m5b" / "holdout.json").write_text(json.dumps({"verdict": "PASS"}), encoding="utf-8")
+    monkeypatch.setattr(m5a, "train", _no_data)
+    last = planted_trend(n_assets=4, n_days=2250, seed=5, start="2016-01-04").prices.index[-1]
+    now = pd.Timestamp(f"{last.date()} 21:00", tz="America/New_York").isoformat()
+    code = main(["paper", "run", "--repo", str(root), "--now", now, *args])
+    out = capsys.readouterr().out
+    assert code in (0, 5), out
+    assert "DRY RUN" in out and "frozen ensemble" in out and "invalid model output" not in out
+    run = json.loads((root / "runs" / "paper" / str(last.date()) / "run-dry-run.json").read_text(encoding="utf-8"))
+    assert run["mode"] == "trade" and run["signal"]["name"] == "ensemble"

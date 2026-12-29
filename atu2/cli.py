@@ -15,11 +15,15 @@
     atu2 cloud-train          train the missing jobs of some configurations within a time budget (no registry)
     atu2 merge-cloud-results  verify cloud outputs (hashes, duplicates, trial cap); --apply merges them
     atu2 cloud-drift          one job retrained elsewhere against the local result
+    atu2 evaluate --final     M5b: the one holdout evaluation (needs the owner's holdout_unlock.txt)
+    atu2 paper run            one paper-bot cycle after the close (dry run unless --send; paper endpoint only)
+    atu2 paper kill           engage the kill switch (the next run flattens; only the owner restarts)
+    atu2 final-report         the M8 final report from whatever results exist
 
 Keys are read from the environment only (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the
 aliases ALPACA_API_KEY / ALPACA_API_SECRET). Nothing printed or logged contains a key.
 Exit codes: 0 ok, 1 data problems found, 2 setup error (config, keys, empty cache),
-3 implausible net Sharpe (treated as a bug), 4 trial cap reached.
+3 implausible net Sharpe (treated as a bug), 4 trial cap reached, 5 paper run finished with alerts.
 """
 
 import argparse
@@ -60,7 +64,9 @@ from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
 from atu2.datasets.loader import load_development, load_final
 from atu2.evaluation.report import markdown_page, render
+from atu2.execution.kill_switch import KillSwitch
 from atu2.experiments import cloud, m5a, m5b
+from atu2.experiments.inference import FrozenEnsembleSource, frozen_members, kronos_shadow_sources
 from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
     ExperimentConfig,
@@ -73,6 +79,10 @@ from atu2.experiments.runner import (
     series_key,
 )
 from atu2.models.kronos import CONTAMINATION_LABEL, compute_kronos_outputs, load_kronos
+from atu2.paper.broker_adapter import AlpacaPaperBroker, Broker, OfflineBroker, requests_http
+from atu2.paper.scheduler import DayInputs, load_state, run_day
+from atu2.paper.settings import load_paper_config
+from atu2.paper.signals import SignalSource, TrendFallback
 
 DEFAULT_DATA_CONFIG = "configs/data.yaml"
 DEFAULT_UNIVERSE = "configs/universe.yaml"
@@ -87,6 +97,7 @@ DEFAULT_PLAN = "configs/experiment_plan.yaml"
 DEFAULT_PLAN_RECORD = "configs/experiment_plan.sha256"
 EXIT_IMPLAUSIBLE = 3
 EXIT_TRIAL_CAP = 4
+EXIT_PAPER_ALERTS = 5
 
 log = get_logger("cli")
 
@@ -584,6 +595,85 @@ def _tickers(args: argparse.Namespace, cache: BarCache) -> list[str] | None:
     return list(universe.confirmed)
 
 
+def cmd_paper_run(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """
+    One paper-bot cycle (atu2/paper/scheduler.py). Dry run (no network) unless --send, which uses
+    Alpaca's paper endpoint only. Paper dates are after the holdout start, so it needs the M5b
+    result and the owner's unlock file; the frozen ensemble trades only if Gate B passed,
+    otherwise only the FALLBACK signal may run.
+    """
+    _, _, protocol = _frozen(args)
+    guard = HoldoutGuard.open_for_final(protocol.holdout, args.repo)
+    pcfg = load_paper_config(args.paper_config)
+    holdout = Path(args.runs_dir) / "m5b" / "holdout.json"
+    if not holdout.exists():
+        _out(f"STOP: paper trading starts after the M5b holdout evaluation ({holdout} is missing)")
+        return 1
+    signal_name = args.signal or pcfg.signal
+    verdict = json.loads(holdout.read_text(encoding="utf-8"))["verdict"]
+    if signal_name == "ensemble" and verdict != "PASS":
+        _out(f"STOP: Gate B is {verdict}: the ensemble is not paper traded; only --signal fallback (FALLBACK) may run")
+        return 1
+    exp = load_experiment(args.config)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = _tickers(args, cache)
+    if tickers is None:
+        return 1
+    try:
+        prices = load_final(cache, tickers, guard, cfg.validation, exp.warm_up_days).prices
+    except DataError as e:
+        _out(f"STOP (no trading, positions kept): {e}")
+        return EXIT_PAPER_ALERTS
+    now = pd.Timestamp(args.now) if args.now else pd.Timestamp.now(tz="UTC")
+    ctx = dataclasses.replace(_m5a_context(args, prices), guard=guard, allow_training=False)
+    signal: SignalSource
+    if signal_name == "fallback":
+        signal = TrendFallback(pcfg.fallback.lookback_days)
+    else:
+        signal = FrozenEnsembleSource(ctx, frozen_members(ctx), ctx.plan.phases.phase3.seeds)
+    shadows = kronos_shadow_sources(ctx) if "kronos" in pcfg.shadow else []
+    repo = Path(args.repo)
+    state_dir = repo / pcfg.state_dir
+    broker: Broker
+    if args.send:
+        broker = AlpacaPaperBroker(alpaca_credentials(), requests_http())
+    else:
+        dry = load_state(state_dir / "state-dry-run.json")
+        broker = OfflineBroker(pcfg.dry_run_equity, dict(dry.get("intended_qty", {})))
+    rec = run_day(
+        DayInputs(
+            prices=prices,
+            expected_session=last_complete_session(now, cfg.download.settle_time),
+            signal=signal,
+            shadows=shadows,
+            broker=broker,
+            cfg=pcfg,
+            weighting=exp.baselines,
+            kill=KillSwitch(repo / pcfg.kill_switch.file),
+            state_dir=state_dir,
+            now=now,
+            send=args.send,
+        )
+    )
+    _out(
+        f"paper bot {'PAPER' if args.send else 'DRY RUN'} session {rec['session']}: mode {rec['mode']}, "
+        f"{len(rec['orders'])} order(s); signal: {rec['signal']['label']}"
+    )
+    for a in rec["alerts"]:
+        _out(f"  ALERT {a}")
+    _out(f"report: {state_dir / rec['session']}")
+    return EXIT_PAPER_ALERTS if rec["alerts"] else 0
+
+
+def cmd_paper_kill(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Engages the kill switch: the next run only flattens; the owner deletes the file to restart."""
+    pcfg = load_paper_config(args.paper_config)
+    kill = KillSwitch(Path(args.repo) / pcfg.kill_switch.file)
+    kill.engage(f"owner: {args.reason}")
+    _out(f"kill switch engaged ({kill.path}): the next run flattens every position; delete the file by hand to restart")
+    return 0
+
+
 def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
     """Renders the one-page report; with --compare, checks two runs have identical metrics."""
     folder = Path(args.runs_dir) / args.run
@@ -956,7 +1046,30 @@ def build_parser() -> argparse.ArgumentParser:
         p.set_defaults(func=func)
     _add_model_commands(sub)
     _add_cloud_commands(sub)
+    _add_paper_commands(sub)
     return parser
+
+
+def _add_paper_commands(sub: Any) -> None:
+    """Paper run / paper kill (owner's M6 = BUILD_PLAN M7 build)."""
+    paper = sub.add_parser("paper", help="paper-trading bot (paper endpoint only; dry run by default)")
+    psub = paper.add_subparsers(dest="action", required=True)
+    p = psub.add_parser("run", help="one daily cycle after the close")
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("--paper-config", default="configs/paper.yaml", help="guardrails, kill switch, halt rules")
+    p.add_argument("--signal", choices=["ensemble", "fallback"], help="default: paper.yaml signal")
+    p.add_argument("--send", action="store_true", help="submit PAPER orders (default: dry run, no network)")
+    p.add_argument("--now", help="run time (ISO, timezone-aware; default: now) for tests and replays")
+    p.add_argument("--repo", default=".", help="repository root (unlock file, state dir, kill file)")
+    p.set_defaults(func=cmd_paper_run)
+    p = psub.add_parser("kill", help="engage the kill switch (flatten on the next run)")
+    _common(p)
+    p.add_argument("--paper-config", default="configs/paper.yaml")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--reason", required=True, help="why (written into the kill file)")
+    p.set_defaults(func=cmd_paper_kill)
 
 
 def _add_model_commands(sub: Any) -> None:

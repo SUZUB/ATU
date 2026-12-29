@@ -43,6 +43,7 @@ from atu2.evaluation.gate import evaluate_gate
 from atu2.evaluation.placebo import placebo_pvalue, random_direction_pvalue
 from atu2.evaluation.report import markdown_page
 from atu2.experiments import m5a
+from atu2.experiments.inference import CheckpointPositions, checkpoint_path, frozen_members
 from atu2.experiments.m5a import Candidate, Context
 from atu2.experiments.runner import EvaluationSettings
 
@@ -73,17 +74,6 @@ def holdout_dates(ctx: Context) -> pd.DatetimeIndex:
     return out
 
 
-def frozen_members(ctx: Context) -> list[Candidate]:
-    """The phase-3 members (runs/m5a/phase3.json), as candidates."""
-    p3 = ctx.out / "phase3.json"
-    p2 = ctx.out / "phase2.json"
-    if not p3.exists() or not p2.exists():
-        raise ConfigError("M5b needs the finished phase 3 (runs/m5a/phase3.json)")
-    keys = json.loads(p3.read_text(encoding="utf-8"))["members"]
-    res = json.loads(p2.read_text(encoding="utf-8"))["results"]
-    return [Candidate(**{k: res[key]["candidate"][k] for k in ("model", "setting", "feature_set")}) for key in keys]
-
-
 def neighbour_settings(ctx: Context, cand: Candidate) -> list[str]:
     """Adjacent fixed settings of the candidate's model in the plan's order."""
     names = list(ctx.plan.models[cand.model])
@@ -101,66 +91,9 @@ def neighbour_sets(ctx: Context, members: Sequence[Candidate]) -> list[tuple[str
     return out
 
 
-def _checkpoint(ctx: Context, cand: Candidate, seed: int, fold: str) -> Path:
-    return ctx.out / "candidates" / cand.key / f"seed_{seed}" / f"{fold}.pt"
-
-
 def _all_seeds(ctx: Context) -> list[int]:
     ph = ctx.plan.phases
     return sorted(set(ph.phase1.seeds) | set(ph.phase2.seeds) | set(ph.phase3.seeds))
-
-
-class _Positions:
-    """Holdout positions per (candidate, seed) from V3 checkpoints, computed once each."""
-
-    def __init__(self, ctx: Context, dates: pd.DatetimeIndex) -> None:
-        self.ctx, self.dates = ctx, dates
-        self.fold = m5a.folds_for(ctx)[-1]
-        self.lev, self.ret, self.bench = m5a.market_arrays(ctx)
-        self.raw: dict[str, Any] = {}
-        self.cache: dict[tuple[str, int], pd.DataFrame] = {}
-        self.reproduced: list[str] = []
-
-    def seed(self, cand: Candidate, seed: int) -> pd.DataFrame:
-        key = (cand.key, seed)
-        if key in self.cache:
-            return self.cache[key]
-        ctx = self.ctx
-        if cand.key not in self.raw:
-            self.raw[cand.key] = m5a.raw_inputs(ctx, cand)
-
-        def job(fold: Any) -> m5a.Job:
-            return m5a.Job(
-                cand,
-                seed,
-                fold,
-                self.raw[cand.key],
-                self.lev,
-                self.ret,
-                self.bench,
-                ctx.prices.tradable.to_numpy(),
-                ctx.plan,
-                ctx.prices.dates,
-                _checkpoint(ctx, cand, seed, self.fold.name),
-                False,
-            )
-
-        saved = m5a.positions_path(ctx, cand, seed)
-        if saved.exists():
-            again = m5a.run_job(job(self.fold))["positions"]
-            before = pd.read_parquet(saved).loc[self.fold.validation].to_numpy()
-            if not np.allclose(again, before, atol=1e-6, equal_nan=True):
-                raise m5a.LeakageError(
-                    f"{cand.key} seed {seed}: the full data does not reproduce the saved {self.fold.name} "
-                    "validation positions"
-                )
-            self.reproduced.append(f"{cand.key}/seed_{seed}")
-        z = m5a.run_job(job(replace(self.fold, validation=self.dates)))["positions"]
-        self.cache[key] = pd.DataFrame(z, index=self.dates, columns=ctx.prices.tickers)
-        return self.cache[key]
-
-    def member(self, cand: Candidate, seeds: Sequence[int]) -> pd.DataFrame:
-        return m5a.mean_frames([self.seed(cand, s) for s in seeds])
 
 
 def holdout_backtest(ctx: Context, z: pd.DataFrame, direction: str) -> ReturnSeries:
@@ -258,7 +191,7 @@ def evaluate_holdout(
     p3_seeds = list(ctx.plan.phases.phase3.seeds)
     fold = m5a.folds_for(ctx)[-1].name
     missing = [
-        f"{c.key}/seed_{s}/{fold}" for c in members for s in p3_seeds if not _checkpoint(ctx, c, s, fold).exists()
+        f"{c.key}/seed_{s}/{fold}" for c in members for s in p3_seeds if not checkpoint_path(ctx, c, s, fold).exists()
     ]
     if missing:
         raise m5a.MissingJobsError(f"{len(missing)} fold-{fold} checkpoints are missing: {', '.join(missing[:9])}")
@@ -312,14 +245,16 @@ def _evaluate(
     seed: int,
 ) -> dict[str, Any]:
     dates = holdout_dates(ctx)
-    pos = _Positions(ctx, dates)
+    pos = CheckpointPositions(ctx, dates)
     ens = m5a.mean_frames([pos.member(c, p3_seeds) for c in members])
     neighbours: list[tuple[str, pd.DataFrame]] = []
     skipped: list[str] = []
     for label, cands in neighbour_sets(ctx, members):
         frames = []
         for c in cands:
-            seeds = p3_seeds if c in members else [s for s in _all_seeds(ctx) if _checkpoint(ctx, c, s, fold).exists()]
+            seeds = (
+                p3_seeds if c in members else [s for s in _all_seeds(ctx) if checkpoint_path(ctx, c, s, fold).exists()]
+            )
             if not seeds:
                 break
             frames.append(pos.member(c, seeds))
