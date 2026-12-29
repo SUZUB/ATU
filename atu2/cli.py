@@ -66,6 +66,7 @@ from atu2.datasets.loader import load_development, load_final
 from atu2.evaluation.report import markdown_page, render
 from atu2.execution.kill_switch import KillSwitch
 from atu2.experiments import cloud, m5a, m5b
+from atu2.experiments.final_report import render_final
 from atu2.experiments.inference import FrozenEnsembleSource, frozen_members, kronos_shadow_sources
 from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
@@ -674,6 +675,32 @@ def cmd_paper_kill(args: argparse.Namespace, cfg: DataConfig) -> int:
     return 0
 
 
+def cmd_final_report(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """M8: the plain-language final report from whatever results exist (reads files only)."""
+    gate, _, _ = _frozen(args)
+    plan = load_plan(args.plan, args.plan_record)
+    inventory = None
+    if args.inventory:
+        prices = _development_prices(args, cfg, load_experiment(args.config))
+        if prices is not None:
+            inventory = m5a.job_inventory(_m5a_context(args, prices))
+    runs = Path(args.runs_dir)
+    md = render_final(
+        runs,
+        gate,
+        hashes=_frozen_hashes(args),
+        trial_cap=plan.trials.cap,
+        inventory=inventory,
+        kill_file=Path(args.repo) / load_paper_config(args.paper_config).kill_switch.file,
+    )
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "final_report.md").write_text(md, encoding="utf-8")
+    (runs / "final_report.html").write_text(markdown_page(md, "ATU 2 final report"), encoding="utf-8")
+    _out(md)
+    _out(f"written: {runs / 'final_report.md'} and final_report.html")
+    return 0
+
+
 def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
     """Renders the one-page report; with --compare, checks two runs have identical metrics."""
     folder = Path(args.runs_dir) / args.run
@@ -1047,7 +1074,22 @@ def build_parser() -> argparse.ArgumentParser:
     _add_model_commands(sub)
     _add_cloud_commands(sub)
     _add_paper_commands(sub)
+    _add_final_report_command(sub)
     return parser
+
+
+def _add_final_report_command(sub: Any) -> None:
+    """final-report (M8)."""
+    p = sub.add_parser("final-report", help="M8 final report from whatever results exist (reads files only)")
+    _common(p)
+    _dev_args(p)
+    p.add_argument("--inventory", action="store_true", help="also count missing jobs (reads development data)")
+    p.add_argument("--paper-config", default="configs/paper.yaml")
+    p.add_argument("--repo", default=".", help="repository root (kill file)")
+    p.add_argument("--kronos-cache", default=paths.kronos_cache())
+    p.add_argument("--kronos-code", default=paths.kronos_code())
+    p.add_argument("--kronos-weights", default=paths.kronos_weights())
+    p.set_defaults(func=cmd_final_report)
 
 
 def _add_paper_commands(sub: Any) -> None:

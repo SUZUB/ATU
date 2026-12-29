@@ -1,14 +1,54 @@
-# ATU 2 (in progress): cost-aware daily trend following
+# ATU 2: cost-aware daily trend following (research and paper trading only)
 
-ATU 2 is a new package, `atu2/`, built milestone by milestone from [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md).
-Its single question: does a cost-aware Momentum Transformer-style model earn a positive net Sharpe ratio at
-1 to 3 bps on data it has never seen? The rules for working on it are in [CLAUDE.md](CLAUDE.md), and the
-decisions are in [docs/adr/](docs/adr/). It is research and paper trading only. It does not touch the legacy
-ATU 1 code described further down.
+## What it is
+ATU 2 is a research platform in `atu2/`, built from [docs/BUILD_PLAN.md](docs/BUILD_PLAN.md). It asks one
+question: does a cost-aware, Momentum Transformer-style daily trend model earn a positive net Sharpe ratio,
+after costs of 1 to 3 bps, on data it has never seen? It trades about 37 US ETFs once a day. The models
+(LSTM, Momentum Transformer, a cross-sectional network, and frozen Kronos-small features) are tested
+against simple baselines on the same folds, with costs always applied. The rules are in
+[CLAUDE.md](CLAUDE.md) and the decisions in [docs/adr/](docs/adr/). There is no live trading. The legacy
+ATU 1 code described further down is separate and untouched.
 
-**Status:** M0 (foundation). This covers the core layer: config, hashing, logging, calendar and errors. It also
-includes the layering test, the synthetic markets, the frozen gate config and CI. There is no data or model
-code yet.
+## Results so far (validation folds, development data only)
+- Baselines and phase 1 (feature sets) are done. Set A (returns and MACD) was adopted. Its validation net
+  Sharpe at 2 bps is about 0.3 long/short.
+- Phase 2 (every model and fixed setting) is partly done. 144 training jobs remain, to be trained in the
+  cloud ([docs/cloud_training.md](docs/cloud_training.md)). Phase 3 (the ensemble) has not run.
+- 58 of the 100 allowed trials are used. The holdout (every session from 2023-12-05) is still locked.
+- The code is complete. The pieces still to run are phase 3 from saved checkpoints, the M5b holdout
+  evaluation, the paper bot and the final report. All of them are tested on synthetic data only.
+
+## The honest outcome rules (frozen before the holdout is opened)
+- Gate B ([configs/gate.yaml](configs/gate.yaml)) needs all of these on the holdout:
+  - a net Sharpe above 0 at 2 bps;
+  - a deflated Sharpe probability of at least 0.95, using the real trial count;
+  - a break-even cost of at least 2x the 2 bps cost;
+  - a random-direction placebo p-value above 0.10 (the placebo shows no skill);
+  - neighbouring settings that keep half the Sharpe.
+- With 72 to 100 trials, the deflated-Sharpe check needs a holdout Sharpe of roughly 2.4
+  (`python scripts/min_sharpe_table.py`). Validation Sharpes are near 0.3, so **FAIL is the expected
+  result**, and it will be reported as it is. Nothing is tuned on the holdout afterwards.
+- The holdout is opened once, by the owner only (`holdout_unlock.txt`, then `atu2 evaluate --final`).
+- Paper trading uses Alpaca's paper endpoint only and runs for at least 3 months before any conclusion
+  ([docs/paper_checklist.md](docs/paper_checklist.md)). After a Gate B FAIL only the FALLBACK long/flat trend
+  bot may be paper traded, and it is labelled FALLBACK everywhere.
+
+## Commands
+```bash
+atu2 train --phase 0                 # M5a report: results, and every missing job
+atu2 train --phase 3 --no-train      # the ensemble from saved checkpoints only
+atu2 evaluate --final                # M5b, once, only with the owner's unlock file
+atu2 paper run                       # one paper-bot cycle, dry run (no network); --send for paper orders
+atu2 final-report                    # plain-language summary of whatever exists
+```
+
+## Resuming training later
+Follow [docs/cloud_training.md](docs/cloud_training.md):
+1. Export the development bundle and the finished jobs.
+2. Train the missing jobs on Kaggle CPUs.
+3. Merge them with `atu2 merge-cloud-results --apply`.
+4. Rebuild locally with `atu2 train --phase 2` and `atu2 train --phase 3`. Every trial is logged in the local
+   registry, and the cap stays 100.
 
 ### Quickstart (Python 3.11+)
 
