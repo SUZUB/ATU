@@ -15,6 +15,7 @@
     atu2 cloud-train          train the missing jobs of some configurations within a time budget (no registry)
     atu2 merge-cloud-results  verify cloud outputs (hashes, duplicates, trial cap); --apply merges them
     atu2 cloud-drift          one job retrained elsewhere against the local result
+    atu2 cost-sensitivity --run ID  tiered costs (only once the owner approves configs/cost_tiers.yaml)
     atu2 evaluate --final     M5b: the one holdout evaluation (needs the owner's holdout_unlock.txt)
     atu2 paper run            one paper-bot cycle after the close (dry run unless --send; paper endpoint only)
     atu2 paper kill           engage the kill switch (the next run flattens; only the owner restarts)
@@ -37,6 +38,7 @@ from typing import Any
 import pandas as pd
 import torch
 
+from atu2.backtest.cost_tiers import CostTiersNotApprovedError, draft_from_table, load_cost_tiers, write_draft
 from atu2.backtest.engine import with_flat_cost
 from atu2.core import paths
 from atu2.core.calendars import trading_days
@@ -63,6 +65,7 @@ from atu2.data.universe import apply_rule, build_price_frame, missing_asset_clas
 from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
 from atu2.datasets.loader import load_development, load_final
+from atu2.evaluation.cost_sensitivity import render_sensitivity, sensitivity
 from atu2.evaluation.report import markdown_page, render
 from atu2.execution.kill_switch import KillSwitch
 from atu2.experiments import cloud, m5a, m5b
@@ -403,9 +406,10 @@ def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
             f"{tier!s:<6}{r['members']:>7}{r['tier_bps']:>10g}{r['median_half_spread_bps']:>11.2f}"
             f"{r['max_half_spread_bps']:>8.2f}  {bool(r['tier_bps_covers_median'])}"
         )
+    rid = new_run_id()
     report = _write_report(
         cfg,
-        f"spreads_{new_run_id()}",
+        f"spreads_{rid}",
         {
             "window": [str(since.date()), str(last.date())],
             "requests": client.requests_made,
@@ -414,7 +418,37 @@ def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
         },
     )
     _out(f"\nreport: {report}")
+    borrow_bps = load_experiment(DEFAULT_EXPERIMENT).borrow_bps_per_year
+    draft = write_draft(
+        Path(cfg.download.data_dir) / "reports" / f"cost_tiers_draft_{rid}.yaml",
+        draft_from_table(table, tiers.tier_bps, borrow_bps, str(report)),
+    )
+    _out(f"draft tier table (approved: false): {draft}")
     _out(f"NOT APPLIED: tiered costs are used only after the owner approves this table into {tiers.approval_file}.")
+    return 0
+
+
+def cmd_cost_sensitivity(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Tiered cost sensitivity of a saved run (ADR 0012); refuses until configs/cost_tiers.yaml is approved."""
+    gate, _, protocol = _frozen(args)
+    t = protocol.costs.tiered_sensitivity
+    try:
+        tiers = load_cost_tiers(args.tiers or t.approval_file, t.tier_bps)
+    except CostTiersNotApprovedError as e:
+        _out(f"STOP: {e}")
+        return 1
+    folder = Path(args.runs_dir) / args.run
+    exp = load_experiment(folder / "config.yaml")
+    series = {k: load_series(folder, k, exp.main_timing) for k in main_keys(exp)}
+    r = sensitivity(series, tiers, gate.reported_cost_levels_bps, gate.central_cost_bps)
+    md = render_sensitivity(r, gate.central_cost_bps)
+    (folder / "cost_sensitivity.json").write_text(json.dumps(r, indent=1), encoding="utf-8")
+    (folder / "cost_sensitivity.md").write_text(md, encoding="utf-8")
+    _out(md)
+    _out(
+        f"written: {folder / 'cost_sensitivity.md'} "
+        f"(a sensitivity: the gate stays at a flat {gate.central_cost_bps:g} bps)"
+    )
     return 0
 
 
@@ -1055,10 +1089,13 @@ def build_parser() -> argparse.ArgumentParser:
     for name, func, help_text in (
         ("evaluate", cmd_evaluate, "placebo and gate PASS/FAIL for a saved run"),
         ("report", cmd_run_report, "one-page report for a saved run"),
+        ("cost-sensitivity", cmd_cost_sensitivity, "tiered costs for a saved run (needs the approved tier table)"),
     ):
         p = sub.add_parser(name, help=help_text)
         _common(p)
-        p.add_argument("--run", required=name == "report", help="run id (folder under --runs-dir)")
+        p.add_argument("--run", required=name != "evaluate", help="run id (folder under --runs-dir)")
+        if name == "cost-sensitivity":
+            p.add_argument("--tiers", help="tier table (default: protocol costs.tiered_sensitivity.approval_file)")
         if name == "evaluate":
             p.add_argument(
                 "--final",
