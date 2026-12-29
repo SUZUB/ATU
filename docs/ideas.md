@@ -11,3 +11,11 @@ Each needs a requirement in the plan before it can be built.
   compare. Tried during M2 and dropped from the gate, because residual trend autocorrelation at
   long lags makes it flag real trend strategies (p about 0.1 to 0.2 on the planted trend).
 - Borrow-cost schedule per fund from the `atu2 data spreads` flags, instead of one carry figure.
+
+## From the code-complete session (2026-12-29)
+- Training cost scale 0.5 (cost term at half the backtest cost during training) and a SoftMin
+  window term in the loss, both from the reference papers. Not added as code: they would go in the
+  frozen experiment plan (its hash would change) and each would cost a trial. Parked here, unused.
+- Paper bot: feature-drift monitor and the weekly paper-vs-backtest comparison from the runbook.
+- A Kronos cache that covers the holdout and paper dates (needed by Kronos members and the Kronos
+  shadow source); the pinned-model computation is an owner step at M5b.
