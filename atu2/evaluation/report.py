@@ -148,3 +148,60 @@ def render(
         f"<pre style='white-space:pre-wrap'>{html.escape(markdown)}</pre>{svg}</body></html>"
     )
     return markdown, page
+
+
+_STYLE = (
+    "body{font-family:sans-serif;max-width:1100px;margin:2em auto;line-height:1.4}"
+    "table{border-collapse:collapse;margin:.6em 0}td,th{border:1px solid #ccc;padding:3px 6px;font-size:13px}"
+    "th{background:#f3f3f3}code{background:#f3f3f3;padding:0 3px}"
+)
+
+
+def _inline(text: str) -> str:
+    """Escaped text with `code` and **bold** spans."""
+    out = html.escape(text)
+    parts = out.split("`")
+    out = "".join(f"<code>{x}</code>" if i % 2 else x for i, x in enumerate(parts)) if len(parts) % 2 else out
+    parts = out.split("**")
+    return "".join(f"<b>{x}</b>" if i % 2 else x for i, x in enumerate(parts)) if len(parts) % 2 else out
+
+
+def _cells(line: str) -> list[str]:
+    return [c.strip() for c in line.strip().strip("|").split("|")]
+
+
+def markdown_page(markdown: str, title: str) -> str:
+    """
+    A standalone HTML page from the report Markdown subset (headings, pipe tables, '- ' lists,
+    paragraphs). Every text is escaped, so nothing in a report can inject markup.
+    """
+    lines = markdown.splitlines()
+    body: list[str] = []
+    i = 0
+    while i < len(lines):
+        line = lines[i]
+        if line.startswith("#"):
+            level = min(len(line) - len(line.lstrip("#")), 6)
+            body.append(f"<h{level}>{_inline(line[level:].strip())}</h{level}>")
+        elif line.startswith("|") and i + 1 < len(lines) and set(lines[i + 1].replace("|", "").strip()) <= {"-", ":"}:
+            rows = [f"<tr>{''.join(f'<th>{_inline(c)}</th>' for c in _cells(line))}</tr>"]
+            i += 2
+            while i < len(lines) and lines[i].startswith("|"):
+                rows.append(f"<tr>{''.join(f'<td>{_inline(c)}</td>' for c in _cells(lines[i]))}</tr>")
+                i += 1
+            body.append("<table>" + "".join(rows) + "</table>")
+            continue
+        elif line.startswith("- "):
+            items = []
+            while i < len(lines) and lines[i].startswith("- "):
+                items.append(f"<li>{_inline(lines[i][2:])}</li>")
+                i += 1
+            body.append("<ul>" + "".join(items) + "</ul>")
+            continue
+        elif line.strip():
+            body.append(f"<p>{_inline(line)}</p>")
+        i += 1
+    return (
+        f"<!doctype html><html><head><meta charset='utf-8'><title>{html.escape(title)}</title>"
+        f"<style>{_STYLE}</style></head><body>{''.join(body)}</body></html>"
+    )

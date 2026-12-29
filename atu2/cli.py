@@ -59,7 +59,7 @@ from atu2.data.universe import apply_rule, build_price_frame, missing_asset_clas
 from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
 from atu2.datasets.loader import load_development
-from atu2.evaluation.report import render
+from atu2.evaluation.report import markdown_page, render
 from atu2.experiments import cloud, m5a
 from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
@@ -651,6 +651,7 @@ def _m5a_context(args: argparse.Namespace, prices: PriceFrame) -> m5a.Context:
         say=_out,
         kronos_code=Path(args.kronos_code),
         kronos_weights=Path(args.kronos_weights),
+        allow_training=not getattr(args, "no_train", False),
     )
 
 
@@ -668,13 +669,18 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
     )
     if args.phase == 0:
         report = m5a.render_report(ctx)
+        ctx.out.mkdir(parents=True, exist_ok=True)
         (ctx.out / "report.md").write_text(report, encoding="utf-8")
+        (ctx.out / "report.html").write_text(markdown_page(report, "ATU 2 M5a report"), encoding="utf-8")
         _out(report)
         return 0
     phase = {1: m5a.phase1, 2: m5a.phase2, 3: m5a.phase3}[args.phase]
     try:
         m5a.check_projection(ctx)
         phase(ctx)
+    except m5a.MissingJobsError as e:
+        _out(f"STOP: {e}")
+        return 1
     except (m5a.ImplausibleResultError, m5a.LeakageError) as e:
         _out(f"STOP: {e}")
         return EXIT_IMPLAUSIBLE
@@ -914,6 +920,11 @@ def _add_model_commands(sub: Any) -> None:
     p.add_argument("--kronos-code", default=paths.kronos_code(), help="pinned Kronos code (leakage re-checks)")
     p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="pinned Kronos weights (leakage re-checks)")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
+    p.add_argument(
+        "--no-train",
+        action="store_true",
+        help="use only saved positions and checkpoints; stop with the list of missing jobs instead of training",
+    )
     p.set_defaults(func=cmd_train)
 
 
