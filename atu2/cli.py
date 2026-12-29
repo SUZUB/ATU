@@ -58,9 +58,9 @@ from atu2.data.spreads import AlpacaQuoteClient, calibration_table, sample_windo
 from atu2.data.universe import apply_rule, build_price_frame, missing_asset_classes
 from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
-from atu2.datasets.loader import load_development
+from atu2.datasets.loader import load_development, load_final
 from atu2.evaluation.report import markdown_page, render
-from atu2.experiments import cloud, m5a
+from atu2.experiments import cloud, m5a, m5b
 from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
     ExperimentConfig,
@@ -520,7 +520,12 @@ def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
 
 
 def cmd_evaluate(args: argparse.Namespace, cfg: DataConfig) -> int:
-    """Placebo and gate for a saved run; writes gate.json."""
+    """Placebo and gate for a saved run; writes gate.json. With --final: the one holdout evaluation (M5b)."""
+    if args.final:
+        return cmd_evaluate_final(args, cfg)
+    if not args.run:
+        _out("ERROR: pass --run ID (or --final for the holdout evaluation)")
+        return 2
     folder = Path(args.runs_dir) / args.run
     exp = load_experiment(folder / "config.yaml")
     gate, ghash, _ = _frozen(args)
@@ -531,6 +536,52 @@ def cmd_evaluate(args: argparse.Namespace, cfg: DataConfig) -> int:
         for c in g["checks"]:
             _out(f"    {'ok  ' if c['passed'] else 'FAIL'} {c['reason']}")
     return 0
+
+
+def cmd_evaluate_final(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """
+    M5b: the single holdout evaluation (atu2/experiments/m5b.py). Raises HoldoutAccessError before any
+    data is read unless the owner's unlock file exists in --repo. Trains nothing.
+    """
+    gate, ghash, protocol = _frozen(args)
+    guard = HoldoutGuard.open_for_final(protocol.holdout, args.repo)  # raises without holdout_unlock.txt
+    exp = load_experiment(args.config)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = _tickers(args, cache)
+    if tickers is None:
+        return 1
+    try:
+        final = load_final(cache, tickers, guard, cfg.validation, exp.warm_up_days)
+    except DataError as e:
+        _out(f"STOP: {e}")
+        return 1
+    ctx = dataclasses.replace(_m5a_context(args, final.prices), guard=guard, allow_training=False)
+    try:
+        r = m5b.evaluate_holdout(ctx, gate, ghash, exp.evaluation, exp.seed)
+    except (m5a.MissingJobsError, m5b.AlreadyEvaluatedError, ConfigError) as e:
+        _out(f"STOP: {e}")
+        return 1
+    except m5a.LeakageError as e:
+        _out(f"STOP: {e}")
+        return EXIT_IMPLAUSIBLE
+    _out(f"M5b {r['name']}: {r['verdict']} on {r['main_direction']} ({r['sessions']} holdout sessions)")
+    for d in m5a.DIRECTIONS:
+        for c in r[d]["gate"]["checks"]:
+            _out(f"  {d:<11}{'ok  ' if c['passed'] else 'FAIL'} {c['reason']}")
+    _out(f"written: {ctx.out.parent / 'm5b'} (holdout.json, report.md, report.html)")
+    return 0
+
+
+def _tickers(args: argparse.Namespace, cache: BarCache) -> list[str] | None:
+    """--tickers, every cached ticker (--all-cached) or the confirmed universe; None if unconfirmed."""
+    tickers = args.tickers or (cache.tickers() if args.all_cached else None)
+    if tickers:
+        return list(tickers)
+    universe = load_universe(args.universe, args.universe_record)
+    if universe.status != "confirmed":
+        _out("ERROR: the universe is not confirmed: pass --tickers or --all-cached")
+        return None
+    return list(universe.confirmed)
 
 
 def cmd_run_report(args: argparse.Namespace, cfg: DataConfig) -> int:
@@ -890,7 +941,16 @@ def build_parser() -> argparse.ArgumentParser:
     ):
         p = sub.add_parser(name, help=help_text)
         _common(p)
-        p.add_argument("--run", required=True, help="run id (folder under --runs-dir)")
+        p.add_argument("--run", required=name == "report", help="run id (folder under --runs-dir)")
+        if name == "evaluate":
+            p.add_argument(
+                "--final",
+                action="store_true",
+                help="M5b: the one holdout evaluation (needs the owner's holdout_unlock.txt in --repo)",
+            )
+            p.add_argument("--repo", default=".", help="repository root that holds holdout_unlock.txt")
+            _dev_args(p)
+            _kronos_args(p)
         if name == "report":
             p.add_argument("--compare", help="another run id: exit 0 only if both runs have identical metrics")
         p.set_defaults(func=func)
