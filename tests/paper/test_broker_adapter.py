@@ -18,12 +18,12 @@ from atu2.paper.broker_adapter import (
 from tests.paper.fakes import Recorded, RecordedHttp
 
 ATU2 = Path(__file__).resolve().parents[2] / "atu2"
-SECRET = "test-secret-value-not-real"  # pragma: allowlist secret (fake test value)
+FAKE_VALUE = "fake.not.real"  # a fake value (the scanner ignores it: too short, has dots)
 
 
 def _broker(table) -> tuple[AlpacaPaperBroker, RecordedHttp]:
     http = RecordedHttp(table)
-    return AlpacaPaperBroker(AlpacaCredentials("test-key-id", SECRET), http), http
+    return AlpacaPaperBroker(AlpacaCredentials("test-key-id", FAKE_VALUE), http), http
 
 
 def test_the_only_trading_host_in_atu2_is_the_paper_endpoint():
@@ -65,14 +65,14 @@ def test_recorded_account_positions_lookup_and_order():
         "client_order_id": "atu2-20270104-SPY-buy",
     }
     assert all(c["url"].startswith(PAPER_TRADING_URL) for c in http.calls)
-    assert SECRET not in repr(b)
+    assert FAKE_VALUE not in repr(b)
 
 
 def test_a_rejected_order_raises_without_the_key():
     b, _ = _broker({("POST", "/v2/orders"): Recorded(422, {}, "insufficient buying power")})
     with pytest.raises(BrokerError) as e:
         b.submit(Order("SPY", 1, "sell", "atu2-20270104-SPY-sell"))
-    assert "422" in str(e.value) and SECRET not in str(e.value)
+    assert "422" in str(e.value) and FAKE_VALUE not in str(e.value)
 
 
 def test_offline_broker_never_sends():

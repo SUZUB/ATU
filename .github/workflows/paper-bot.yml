@@ -1,16 +1,22 @@
-# Paper-trading bot host (docs/bot_hosting.md). Prepared before M6: the bot does not exist yet, so
-# every run only confirms the trigger reached GitHub. It reads no secret and sends no order.
+# Paper-trading bot host (docs/bot_hosting.md, docs/paper_checklist.md). PAPER ONLY (NFR-12).
 #
-# Trigger: workflow_dispatch, called by an external cron (cron-job.org) through the GitHub API.
-# The schedule block is a fallback only. Its job is skipped unless the repository variable
-# PAPER_BOT_SCHEDULE is "enabled", which is not set (M6 constraint: no schedule is enabled).
+# Trigger: workflow_dispatch, called by an external cron (cron-job.org) through the GitHub API at
+# 20:30 New York time on trading days. The schedule block is a fallback only; its job is skipped
+# unless the repository variable PAPER_BOT_SCHEDULE is "enabled" (not set).
+#
+# The bot steps run only when the repository variable PAPER_BOT_ENABLED is "enabled" (not set).
+# Until then every run only confirms the trigger reached GitHub: no secret is read, no order sent.
+# Even when enabled, `mode: dry-run` (the default) never sends an order and uses no broker API;
+# `mode: paper` adds --send, which talks to Alpaca's paper endpoint only (hard-coded in the code).
+# The bot itself refuses to run without the frozen model files, the M5b result and the owner's
+# holdout_unlock.txt (git-ignored), which a hosted runner does not have: see docs/paper_checklist.md.
 name: paper-bot
 
 on:
   workflow_dispatch:
     inputs:
       mode:
-        description: "dry-run (default) or paper (refused until M6 is built)"
+        description: "dry-run (default, no orders) or paper (paper orders via --send)"
         type: choice
         options: [dry-run, paper]
         default: dry-run
@@ -29,21 +35,68 @@ jobs:
   bot:
     if: github.event_name == 'workflow_dispatch' || vars.PAPER_BOT_SCHEDULE == 'enabled'
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     env:
       EVENT: ${{ github.event_name }}
       MODE: ${{ inputs.mode || 'dry-run' }}
       REF: ${{ github.ref_name }}
+      ENABLED: ${{ vars.PAPER_BOT_ENABLED == 'enabled' }}
+      OMP_NUM_THREADS: "1"
     steps:
       - uses: actions/checkout@v4
 
       - name: Trigger received
         run: |
-          echo "paper-bot: event=$EVENT mode=$MODE ref=$REF"
-          echo "M6 is not built yet: nothing is traded and no secret is read."
+          echo "paper-bot: event=$EVENT mode=$MODE ref=$REF enabled=$ENABLED"
+          if [ "$ENABLED" != "true" ]; then
+            echo "PAPER_BOT_ENABLED is not set: nothing is traded and no secret is read."
+          fi
 
-      - name: Refuse paper mode until M6
-        if: env.MODE != 'dry-run'
+      - name: Refuse paper mode unless enabled
+        if: env.MODE != 'dry-run' && env.ENABLED != 'true'
         run: |
-          echo "REFUSED: paper mode needs the M6 bot (dry-run only for now)"
+          echo "REFUSED: paper mode needs PAPER_BOT_ENABLED=enabled (docs/paper_checklist.md)"
           exit 1
+
+      - uses: actions/setup-python@v5
+        if: env.ENABLED == 'true'
+        with:
+          python-version: "3.11"
+
+      - name: Install (pinned)
+        if: env.ENABLED == 'true'
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-lock.txt
+          pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -e . --no-deps
+
+      - name: Frozen hashes
+        if: env.ENABLED == 'true'
+        run: |
+          python scripts/gate_hash.py
+          python scripts/protocol_hash.py
+
+      - name: Update bars (stale or failed data means no trading)
+        if: env.ENABLED == 'true'
+        env:
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+        run: atu2 data download
+
+      - name: Paper bot cycle
+        if: env.ENABLED == 'true'
+        env:
+          APCA_API_KEY_ID: ${{ secrets.APCA_API_KEY_ID }}
+          APCA_API_SECRET_KEY: ${{ secrets.APCA_API_SECRET_KEY }}
+        run: |
+          if [ "$MODE" = "paper" ]; then atu2 paper run --send; else atu2 paper run; fi
+
+      - name: Keep the day's report
+        if: always() && env.ENABLED == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: paper-${{ github.run_id }}
+          path: runs/paper/
+          if-no-files-found: ignore
+          retention-days: 90
