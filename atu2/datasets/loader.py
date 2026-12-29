@@ -9,7 +9,7 @@ validation fails).
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from atu2.core.errors import DataError
+from atu2.core.errors import DataError, HoldoutAccessError
 from atu2.core.types import PriceFrame
 from atu2.data.cache import BarCache
 from atu2.data.settings import ValidationSettings
@@ -48,4 +48,32 @@ def load_development(
         listing = "; ".join(f"{f.ticker} {f.check}: {f.message}" for f in errors[:10])
         more = f" (+{len(errors) - 10} more)" if len(errors) > 10 else ""
         raise DataError(f"development data failed validation: {listing}{more}")
+    return DevelopmentData(build_price_frame(bars, warm_up_days), tuple(found))
+
+
+def load_final(
+    cache: BarCache,
+    tickers: Sequence[str],
+    guard: HoldoutGuard,
+    validation: ValidationSettings,
+    warm_up_days: int,
+) -> DevelopmentData:
+    """
+    Development and holdout bars for `atu2 evaluate --final` only (M5b). Raises HoldoutAccessError
+    unless the guard was opened with the owner's unlock file (HoldoutGuard.open_for_final).
+    """
+    if not guard.final:
+        raise HoldoutAccessError("holdout bars are read only by `atu2 evaluate --final` with the unlock file")
+    bars = {}
+    found: list[Finding] = []
+    for t in tickers:
+        df = cache.read(t)
+        if df is None or len(df) == 0 or df.index.max() < guard.start:
+            raise DataError(f"{t}: no cached holdout data in {cache.root}")
+        found += findings(t, df, validation)
+        bars[t] = df
+    errors = [f for f in found if f.severity == "error"]
+    if errors:
+        listing = "; ".join(f"{f.ticker} {f.check}: {f.message}" for f in errors[:10])
+        raise DataError(f"final data failed validation: {listing}")
     return DevelopmentData(build_price_frame(bars, warm_up_days), tuple(found))

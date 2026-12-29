@@ -359,18 +359,7 @@ def export_completed_jobs(
 
 
 # ----------------------------------------------------------------------------- cloud runner
-def planned_candidates(ctx: m5a.Context) -> dict[str, m5a.Candidate]:
-    """Every pre-registered configuration (phase 1 sets; phase 2 on the adopted set) by key."""
-    p1, p2 = ctx.plan.phases.phase1, ctx.plan.phases.phase2
-    out = {c.key: c for c in (m5a.Candidate(p1.model, p1.setting, fs) for fs in (*p1.base_sets, *p1.level_sets))}
-    phase1 = ctx.out / "phase1.json"
-    if phase1.exists():
-        adopted = json.loads(phase1.read_text(encoding="utf-8"))["adopted"]
-        for model, settings in p2.candidates.items():
-            for st in settings:
-                c = m5a.Candidate(model, st, "kronos" if model == "kronos_small" else adopted)
-                out[c.key] = c
-    return out
+planned_candidates = m5a.planned_candidates  # shared with the M5a report's job inventory
 
 
 def expected_jobs(ctx: m5a.Context, key: str) -> list[JobId]:
@@ -506,7 +495,7 @@ def cloud_jobs(
                         ctx.plan,
                         ctx.prices.dates,
                         ckpt,
-                        tuple(ctx.prices.tickers),
+                        tickers=tuple(ctx.prices.tickers),
                     )
                 )
     return jobs

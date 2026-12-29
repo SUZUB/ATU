@@ -63,6 +63,10 @@ class LossPlan:
     vol_ewm_span_days: int
     max_vol_scale: float
     max_gross_exposure: float
+    # Optional paper ideas, OFF and absent from configs/experiment_plan.yaml (adding them would change
+    # the frozen plan hash and cost a trial each): training cost multiplier and SoftMin window term.
+    train_cost_scale: float = 1.0
+    softmin_window_weight: float = 0.0
 
 
 @dataclass(frozen=True)

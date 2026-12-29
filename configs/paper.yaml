@@ -1,0 +1,39 @@
+# Paper bot (M6 in the owner's naming = BUILD_PLAN M7 build; FR-19, FR-20, NFR-12). PAPER ONLY:
+# the Alpaca paper endpoint is hard-coded in atu2/paper/broker_adapter.py; there is no live path.
+# `atu2 paper run` is a dry run unless --send is given. Changes during the paper window: logged bug
+# fixes only. Units: weights and turnover as fractions of equity, money in USD, New York time.
+version: 1
+
+# ensemble: the frozen phase-3 ensemble (needs the M5b result); fallback: the FALLBACK long/flat
+# trend bot (labelled FALLBACK in every report; not the gated model).
+signal: ensemble
+
+# Signal sources that only log their positions and never trade (Kronos stays in shadow mode).
+shadow: [kronos]
+
+state_dir: runs/paper
+dry_run_equity: 100000.0     # equity the offline dry run assumes (no network)
+max_abs_position: 1.0        # model positions outside [-1, 1] (or NaN) are invalid -> flat for the run
+
+caps:
+  max_position: 0.25         # |w| per asset
+  max_gross: 2.0             # sum |w|, the backtest's cap
+  max_daily_turnover: 1.0    # sum |dw| in one run; above it no order is sent (alert)
+  min_order_usd: 50.0        # smaller differences are not traded
+
+kill_switch:
+  file: runs/paper/KILL      # while it exists: flatten only; only the owner deletes it (manual restart)
+  max_drawdown: 0.20         # engage when equity falls this far below its peak
+
+# M7 halt rules (locked decision D9: paper only until the gate and three months of paper results pass)
+halt:
+  min_paper_window_months: 3
+  max_turnover_vs_backtest: 2.0
+  max_alert_days: 3
+
+fallback:
+  lookback_days: 252
+
+order_window:                # Alpaca market-on-open (OPG) acceptance window
+  opens: "19:00"
+  closes: "09:28"

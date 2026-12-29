@@ -65,6 +65,10 @@ class TrialCapError(ATUError):
     """Starting a configuration would take the registry above the plan's trial cap."""
 
 
+class MissingJobsError(ATUError):
+    """A no-training run needs jobs that have neither positions nor a checkpoint."""
+
+
 class LeakageError(ATUError):
     """A leakage re-check of a flagged candidate found inputs that change when future data is removed."""
 
@@ -102,6 +106,7 @@ class Context:
     say: Callable[[str], None]
     kronos_code: Path = Path("data/external/kronos")
     kronos_weights: Path = Path("data/external/hf")
+    allow_training: bool = True  # False: only saved positions and checkpoints are used (no training)
 
 
 # ----------------------------------------------------------------------------- data
@@ -172,6 +177,7 @@ class Job:
     plan: ExperimentPlan
     dates: pd.DatetimeIndex
     checkpoint: Path
+    allow_training: bool = True
 
 
 def _resume(job: Job, data: TrainData, val: npt.NDArray[np.int64], n_features: int) -> dict[str, Any] | None:
@@ -214,7 +220,13 @@ def run_job(job: Job) -> dict[str, Any]:
     data = TrainData(x, usable, job.lev, job.ret, job.bench)
     lp = job.plan.loss
     lw = LossWeights(
-        lp.cost_bps / 1e4, lp.borrow_bps_per_year / 1e4, lp.turnover_penalty, lp.corr_penalty, lp.max_gross_exposure
+        lp.cost_bps / 1e4,
+        lp.borrow_bps_per_year / 1e4,
+        lp.turnover_penalty,
+        lp.corr_penalty,
+        lp.max_gross_exposure,
+        cost_scale=lp.train_cost_scale,
+        softmin_weight=lp.softmin_window_weight,
     )
     setting = job.plan.models[job.cand.model][job.cand.setting]
     window = job.plan.training.window_days
@@ -222,6 +234,10 @@ def run_job(job: Job) -> dict[str, Any]:
     resumed = _resume(job, data, val, n_features)
     if resumed is not None:
         return resumed
+    if not job.allow_training:
+        raise MissingJobsError(
+            f"{job.cand.key} seed {job.seed} {job.fold.name}: no usable checkpoint (training is off)"
+        )
     result = train(
         lambda: build_model(job.cand.model, setting, n_features, window),
         data,
@@ -259,6 +275,15 @@ def train_candidate(ctx: Context, cand: Candidate, seeds: Sequence[int], folds: 
     for s in seeds:
         if s not in todo:
             out[s] = pd.read_parquet(positions_path(ctx, cand, s))
+    if todo and not ctx.allow_training:
+        missing = [
+            f"{cand.key}/seed_{s}/{f.name}"
+            for s in todo
+            for f in folds
+            if not (ctx.out / "candidates" / cand.key / f"seed_{s}" / f"{f.name}.pt").exists()
+        ]
+        if missing:
+            raise MissingJobsError(f"{len(missing)} jobs are missing and training is off: {', '.join(missing[:9])}")
     if todo:
         _check_cap(ctx, cand)
         raw = raw_inputs(ctx, cand)
@@ -276,6 +301,7 @@ def train_candidate(ctx: Context, cand: Candidate, seeds: Sequence[int], folds: 
                 ctx.plan,
                 ctx.prices.dates,
                 ctx.out / "candidates" / cand.key / f"seed_{s}" / f"{f.name}.pt",
+                ctx.allow_training,
             )
             for s in todo
             for f in folds
@@ -616,6 +642,55 @@ def baseline_table(ctx: Context) -> dict[str, Any]:
             w = baseline_weights(name, ctx.prices, ctx.baselines, d)  # type: ignore[arg-type]
             out[f"{name}/{d}"] = metrics(ctx, _validation_backtest(ctx, w))
     return out
+
+
+# ----------------------------------------------------------------------------- inventory
+def planned_candidates(ctx: Context) -> dict[str, Candidate]:
+    """Every pre-registered configuration (phase 1 sets; phase 2 on the adopted set once phase 1 ran) by key."""
+    p1, p2 = ctx.plan.phases.phase1, ctx.plan.phases.phase2
+    out = {c.key: c for c in (Candidate(p1.model, p1.setting, fs) for fs in (*p1.base_sets, *p1.level_sets))}
+    phase1 = ctx.out / "phase1.json"
+    if phase1.exists():
+        adopted = json.loads(phase1.read_text(encoding="utf-8"))["adopted"]
+        for model, settings in p2.candidates.items():
+            for st in settings:
+                c = Candidate(model, st, "kronos" if model == "kronos_small" else adopted)
+                out[c.key] = c
+    return out
+
+
+def job_inventory(ctx: Context) -> list[dict[str, Any]]:
+    """
+    Per planned configuration: jobs expected (plan seeds x folds), jobs with a checkpoint, seeds with
+    stitched positions, and the missing jobs (neither positions for the seed nor a checkpoint). Once
+    phase 2 is complete, the phase-3 members (frozen rule) also expect the phase-3 seeds. Read-only.
+    """
+    folds = [v.name for v in ctx.plan.folds.validation]
+    common = set(ctx.plan.phases.phase1.seeds) | set(ctx.plan.phases.phase2.seeds)
+    members: list[str] = []
+    phase2 = ctx.out / "phase2.json"
+    if phase2.exists():
+        p2 = json.loads(phase2.read_text(encoding="utf-8"))
+        if not p2.get("partial"):
+            members = choose_members(ctx, p2)[0]
+    rows = []
+    for key in planned_candidates(ctx):
+        seeds = sorted(common | set(ctx.plan.phases.phase3.seeds)) if key in members else sorted(common)
+        base = ctx.out / "candidates" / key
+        done = [(s, f) for s in seeds for f in folds if (base / f"seed_{s}" / f"{f}.pt").exists()]
+        positions = [s for s in seeds if (base / f"seed_{s}" / "positions.parquet").exists()]
+        missing = [f"seed_{s}/{f}" for s in seeds for f in folds if s not in positions and (s, f) not in done]
+        rows.append(
+            {
+                "key": key,
+                "expected": len(seeds) * len(folds),
+                "checkpointed": len(done),
+                "seeds_with_positions": len(positions),
+                "seeds": len(seeds),
+                "missing": missing,
+            }
+        )
+    return rows
 
 
 # ----------------------------------------------------------------------------- phases
@@ -970,4 +1045,27 @@ def render_report(ctx: Context) -> str:
         md += ["", f"Trials in registry: {p3['trial_count']} (cap {ctx.plan.trials.cap})."]
     if base is not None:
         md += _baseline_section(base, levels, c, folds)
+    md += _inventory_section(ctx)
     return "\n".join(md) + "\n"
+
+
+def _inventory_section(ctx: Context) -> list[str]:
+    """Phases not run yet and every planned configuration's jobs, with the missing ones listed."""
+    md = ["", "## Status: phases and jobs"]
+    for n in (1, 2, 3):
+        path = ctx.out / f"phase{n}.json"
+        if not path.exists():
+            md.append(f"- phase {n}: not run yet")
+        elif json.loads(path.read_text(encoding="utf-8")).get("partial"):
+            md.append(f"- phase {n}: partial (stopped or still running)")
+    md += ["", "| configuration | jobs checkpointed | seeds with positions | missing jobs |", "|---|---|---|---|"]
+    total = 0
+    for r in job_inventory(ctx):
+        miss = r["missing"]
+        total += len(miss)
+        shown = (", ".join(miss[:6]) + (f" ... (+{len(miss) - 6})" if len(miss) > 6 else "")) if miss else "none"
+        md.append(
+            f"| {r['key']} | {r['checkpointed']}/{r['expected']} | {r['seeds_with_positions']}/{r['seeds']} | {shown} |"
+        )
+    md += ["", f"Missing jobs in total: {total}."]
+    return md

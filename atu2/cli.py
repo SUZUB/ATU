@@ -15,11 +15,16 @@
     atu2 cloud-train          train the missing jobs of some configurations within a time budget (no registry)
     atu2 merge-cloud-results  verify cloud outputs (hashes, duplicates, trial cap); --apply merges them
     atu2 cloud-drift          one job retrained elsewhere against the local result
+    atu2 cost-sensitivity --run ID  tiered costs (only once the owner approves configs/cost_tiers.yaml)
+    atu2 evaluate --final     M5b: the one holdout evaluation (needs the owner's holdout_unlock.txt)
+    atu2 paper run            one paper-bot cycle after the close (dry run unless --send; paper endpoint only)
+    atu2 paper kill           engage the kill switch (the next run flattens; only the owner restarts)
+    atu2 final-report         the M8 final report from whatever results exist
 
 Keys are read from the environment only (APCA_API_KEY_ID / APCA_API_SECRET_KEY, or the
 aliases ALPACA_API_KEY / ALPACA_API_SECRET). Nothing printed or logged contains a key.
 Exit codes: 0 ok, 1 data problems found, 2 setup error (config, keys, empty cache),
-3 implausible net Sharpe (treated as a bug), 4 trial cap reached.
+3 implausible net Sharpe (treated as a bug), 4 trial cap reached, 5 paper run finished with alerts.
 """
 
 import argparse
@@ -33,6 +38,7 @@ from typing import Any
 import pandas as pd
 import torch
 
+from atu2.backtest.cost_tiers import CostTiersNotApprovedError, draft_from_table, load_cost_tiers, write_draft
 from atu2.backtest.engine import with_flat_cost
 from atu2.core import paths
 from atu2.core.calendars import trading_days
@@ -58,9 +64,13 @@ from atu2.data.spreads import AlpacaQuoteClient, calibration_table, sample_windo
 from atu2.data.universe import apply_rule, build_price_frame, missing_asset_classes
 from atu2.data.validators import findings
 from atu2.datasets.holdout_guard import HoldoutGuard
-from atu2.datasets.loader import load_development
-from atu2.evaluation.report import render
-from atu2.experiments import cloud, m5a
+from atu2.datasets.loader import load_development, load_final
+from atu2.evaluation.cost_sensitivity import render_sensitivity, sensitivity
+from atu2.evaluation.report import markdown_page, render
+from atu2.execution.kill_switch import KillSwitch
+from atu2.experiments import cloud, m5a, m5b
+from atu2.experiments.final_report import render_final
+from atu2.experiments.inference import FrozenEnsembleSource, frozen_members, kronos_shadow_sources
 from atu2.experiments.registry import Registry, git_sha
 from atu2.experiments.runner import (
     ExperimentConfig,
@@ -73,6 +83,10 @@ from atu2.experiments.runner import (
     series_key,
 )
 from atu2.models.kronos import CONTAMINATION_LABEL, compute_kronos_outputs, load_kronos
+from atu2.paper.broker_adapter import AlpacaPaperBroker, Broker, OfflineBroker, requests_http
+from atu2.paper.scheduler import DayInputs, load_state, run_day
+from atu2.paper.settings import load_paper_config
+from atu2.paper.signals import SignalSource, TrendFallback
 
 DEFAULT_DATA_CONFIG = "configs/data.yaml"
 DEFAULT_UNIVERSE = "configs/universe.yaml"
@@ -87,6 +101,7 @@ DEFAULT_PLAN = "configs/experiment_plan.yaml"
 DEFAULT_PLAN_RECORD = "configs/experiment_plan.sha256"
 EXIT_IMPLAUSIBLE = 3
 EXIT_TRIAL_CAP = 4
+EXIT_PAPER_ALERTS = 5
 
 log = get_logger("cli")
 
@@ -391,9 +406,10 @@ def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
             f"{tier!s:<6}{r['members']:>7}{r['tier_bps']:>10g}{r['median_half_spread_bps']:>11.2f}"
             f"{r['max_half_spread_bps']:>8.2f}  {bool(r['tier_bps_covers_median'])}"
         )
+    rid = new_run_id()
     report = _write_report(
         cfg,
-        f"spreads_{new_run_id()}",
+        f"spreads_{rid}",
         {
             "window": [str(since.date()), str(last.date())],
             "requests": client.requests_made,
@@ -402,7 +418,37 @@ def cmd_spreads(args: argparse.Namespace, cfg: DataConfig) -> int:
         },
     )
     _out(f"\nreport: {report}")
+    borrow_bps = load_experiment(DEFAULT_EXPERIMENT).borrow_bps_per_year
+    draft = write_draft(
+        Path(cfg.download.data_dir) / "reports" / f"cost_tiers_draft_{rid}.yaml",
+        draft_from_table(table, tiers.tier_bps, borrow_bps, str(report)),
+    )
+    _out(f"draft tier table (approved: false): {draft}")
     _out(f"NOT APPLIED: tiered costs are used only after the owner approves this table into {tiers.approval_file}.")
+    return 0
+
+
+def cmd_cost_sensitivity(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Tiered cost sensitivity of a saved run (ADR 0012); refuses until configs/cost_tiers.yaml is approved."""
+    gate, _, protocol = _frozen(args)
+    t = protocol.costs.tiered_sensitivity
+    try:
+        tiers = load_cost_tiers(args.tiers or t.approval_file, t.tier_bps)
+    except CostTiersNotApprovedError as e:
+        _out(f"STOP: {e}")
+        return 1
+    folder = Path(args.runs_dir) / args.run
+    exp = load_experiment(folder / "config.yaml")
+    series = {k: load_series(folder, k, exp.main_timing) for k in main_keys(exp)}
+    r = sensitivity(series, tiers, gate.reported_cost_levels_bps, gate.central_cost_bps)
+    md = render_sensitivity(r, gate.central_cost_bps)
+    (folder / "cost_sensitivity.json").write_text(json.dumps(r, indent=1), encoding="utf-8")
+    (folder / "cost_sensitivity.md").write_text(md, encoding="utf-8")
+    _out(md)
+    _out(
+        f"written: {folder / 'cost_sensitivity.md'} "
+        f"(a sensitivity: the gate stays at a flat {gate.central_cost_bps:g} bps)"
+    )
     return 0
 
 
@@ -520,7 +566,12 @@ def cmd_backtest(args: argparse.Namespace, cfg: DataConfig) -> int:
 
 
 def cmd_evaluate(args: argparse.Namespace, cfg: DataConfig) -> int:
-    """Placebo and gate for a saved run; writes gate.json."""
+    """Placebo and gate for a saved run; writes gate.json. With --final: the one holdout evaluation (M5b)."""
+    if args.final:
+        return cmd_evaluate_final(args, cfg)
+    if not args.run:
+        _out("ERROR: pass --run ID (or --final for the holdout evaluation)")
+        return 2
     folder = Path(args.runs_dir) / args.run
     exp = load_experiment(folder / "config.yaml")
     gate, ghash, _ = _frozen(args)
@@ -530,6 +581,157 @@ def cmd_evaluate(args: argparse.Namespace, cfg: DataConfig) -> int:
         _out(f"{key:<42}{g['verdict']}")
         for c in g["checks"]:
             _out(f"    {'ok  ' if c['passed'] else 'FAIL'} {c['reason']}")
+    return 0
+
+
+def cmd_evaluate_final(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """
+    M5b: the single holdout evaluation (atu2/experiments/m5b.py). Raises HoldoutAccessError before any
+    data is read unless the owner's unlock file exists in --repo. Trains nothing.
+    """
+    gate, ghash, protocol = _frozen(args)
+    guard = HoldoutGuard.open_for_final(protocol.holdout, args.repo)  # raises without holdout_unlock.txt
+    exp = load_experiment(args.config)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = _tickers(args, cache)
+    if tickers is None:
+        return 1
+    try:
+        final = load_final(cache, tickers, guard, cfg.validation, exp.warm_up_days)
+    except DataError as e:
+        _out(f"STOP: {e}")
+        return 1
+    ctx = dataclasses.replace(_m5a_context(args, final.prices), guard=guard, allow_training=False)
+    try:
+        r = m5b.evaluate_holdout(ctx, gate, ghash, exp.evaluation, exp.seed)
+    except (m5a.MissingJobsError, m5b.AlreadyEvaluatedError, ConfigError) as e:
+        _out(f"STOP: {e}")
+        return 1
+    except m5a.LeakageError as e:
+        _out(f"STOP: {e}")
+        return EXIT_IMPLAUSIBLE
+    _out(f"M5b {r['name']}: {r['verdict']} on {r['main_direction']} ({r['sessions']} holdout sessions)")
+    for d in m5a.DIRECTIONS:
+        for c in r[d]["gate"]["checks"]:
+            _out(f"  {d:<11}{'ok  ' if c['passed'] else 'FAIL'} {c['reason']}")
+    _out(f"written: {ctx.out.parent / 'm5b'} (holdout.json, report.md, report.html)")
+    return 0
+
+
+def _tickers(args: argparse.Namespace, cache: BarCache) -> list[str] | None:
+    """--tickers, every cached ticker (--all-cached) or the confirmed universe; None if unconfirmed."""
+    tickers = args.tickers or (cache.tickers() if args.all_cached else None)
+    if tickers:
+        return list(tickers)
+    universe = load_universe(args.universe, args.universe_record)
+    if universe.status != "confirmed":
+        _out("ERROR: the universe is not confirmed: pass --tickers or --all-cached")
+        return None
+    return list(universe.confirmed)
+
+
+def cmd_paper_run(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """
+    One paper-bot cycle (atu2/paper/scheduler.py). Dry run (no network) unless --send, which uses
+    Alpaca's paper endpoint only. Paper dates are after the holdout start, so it needs the M5b
+    result and the owner's unlock file; the frozen ensemble trades only if Gate B passed,
+    otherwise only the FALLBACK signal may run.
+    """
+    _, _, protocol = _frozen(args)
+    guard = HoldoutGuard.open_for_final(protocol.holdout, args.repo)
+    pcfg = load_paper_config(args.paper_config)
+    holdout = Path(args.runs_dir) / "m5b" / "holdout.json"
+    if not holdout.exists():
+        _out(f"STOP: paper trading starts after the M5b holdout evaluation ({holdout} is missing)")
+        return 1
+    signal_name = args.signal or pcfg.signal
+    verdict = json.loads(holdout.read_text(encoding="utf-8"))["verdict"]
+    if signal_name == "ensemble" and verdict != "PASS":
+        _out(f"STOP: Gate B is {verdict}: the ensemble is not paper traded; only --signal fallback (FALLBACK) may run")
+        return 1
+    exp = load_experiment(args.config)
+    cache = BarCache(Path(args.data_dir or cfg.download.data_dir) / "raw" / exp.feed, exp.feed)
+    tickers = _tickers(args, cache)
+    if tickers is None:
+        return 1
+    try:
+        prices = load_final(cache, tickers, guard, cfg.validation, exp.warm_up_days).prices
+    except DataError as e:
+        _out(f"STOP (no trading, positions kept): {e}")
+        return EXIT_PAPER_ALERTS
+    now = pd.Timestamp(args.now) if args.now else pd.Timestamp.now(tz="UTC")
+    ctx = dataclasses.replace(_m5a_context(args, prices), guard=guard, allow_training=False)
+    signal: SignalSource
+    if signal_name == "fallback":
+        signal = TrendFallback(pcfg.fallback.lookback_days)
+    else:
+        signal = FrozenEnsembleSource(ctx, frozen_members(ctx), ctx.plan.phases.phase3.seeds)
+    shadows = kronos_shadow_sources(ctx) if "kronos" in pcfg.shadow else []
+    repo = Path(args.repo)
+    state_dir = repo / pcfg.state_dir
+    broker: Broker
+    if args.send:
+        broker = AlpacaPaperBroker(alpaca_credentials(), requests_http())
+    else:
+        dry = load_state(state_dir / "state-dry-run.json")
+        broker = OfflineBroker(pcfg.dry_run_equity, dict(dry.get("intended_qty", {})))
+    rec = run_day(
+        DayInputs(
+            prices=prices,
+            expected_session=last_complete_session(now, cfg.download.settle_time),
+            signal=signal,
+            shadows=shadows,
+            broker=broker,
+            cfg=pcfg,
+            weighting=exp.baselines,
+            kill=KillSwitch(repo / pcfg.kill_switch.file),
+            state_dir=state_dir,
+            now=now,
+            send=args.send,
+        )
+    )
+    _out(
+        f"paper bot {'PAPER' if args.send else 'DRY RUN'} session {rec['session']}: mode {rec['mode']}, "
+        f"{len(rec['orders'])} order(s); signal: {rec['signal']['label']}"
+    )
+    for a in rec["alerts"]:
+        _out(f"  ALERT {a}")
+    _out(f"report: {state_dir / rec['session']}")
+    return EXIT_PAPER_ALERTS if rec["alerts"] else 0
+
+
+def cmd_paper_kill(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """Engages the kill switch: the next run only flattens; the owner deletes the file to restart."""
+    pcfg = load_paper_config(args.paper_config)
+    kill = KillSwitch(Path(args.repo) / pcfg.kill_switch.file)
+    kill.engage(f"owner: {args.reason}")
+    _out(f"kill switch engaged ({kill.path}): the next run flattens every position; delete the file by hand to restart")
+    return 0
+
+
+def cmd_final_report(args: argparse.Namespace, cfg: DataConfig) -> int:
+    """M8: the plain-language final report from whatever results exist (reads files only)."""
+    gate, _, _ = _frozen(args)
+    plan = load_plan(args.plan, args.plan_record)
+    inventory = None
+    if args.inventory:
+        prices = _development_prices(args, cfg, load_experiment(args.config))
+        if prices is not None:
+            inventory = m5a.job_inventory(_m5a_context(args, prices))
+    runs = Path(args.runs_dir)
+    md = render_final(
+        runs,
+        gate,
+        hashes=_frozen_hashes(args),
+        trial_cap=plan.trials.cap,
+        inventory=inventory,
+        kill_file=Path(args.repo) / load_paper_config(args.paper_config).kill_switch.file,
+    )
+    runs.mkdir(parents=True, exist_ok=True)
+    (runs / "final_report.md").write_text(md, encoding="utf-8")
+    (runs / "final_report.html").write_text(markdown_page(md, "ATU 2 final report"), encoding="utf-8")
+    _out(md)
+    _out(f"written: {runs / 'final_report.md'} and final_report.html")
     return 0
 
 
@@ -651,6 +853,7 @@ def _m5a_context(args: argparse.Namespace, prices: PriceFrame) -> m5a.Context:
         say=_out,
         kronos_code=Path(args.kronos_code),
         kronos_weights=Path(args.kronos_weights),
+        allow_training=not getattr(args, "no_train", False),
     )
 
 
@@ -668,13 +871,18 @@ def cmd_train(args: argparse.Namespace, cfg: DataConfig) -> int:
     )
     if args.phase == 0:
         report = m5a.render_report(ctx)
+        ctx.out.mkdir(parents=True, exist_ok=True)
         (ctx.out / "report.md").write_text(report, encoding="utf-8")
+        (ctx.out / "report.html").write_text(markdown_page(report, "ATU 2 M5a report"), encoding="utf-8")
         _out(report)
         return 0
     phase = {1: m5a.phase1, 2: m5a.phase2, 3: m5a.phase3}[args.phase]
     try:
         m5a.check_projection(ctx)
         phase(ctx)
+    except m5a.MissingJobsError as e:
+        _out(f"STOP: {e}")
+        return 1
     except (m5a.ImplausibleResultError, m5a.LeakageError) as e:
         _out(f"STOP: {e}")
         return EXIT_IMPLAUSIBLE
@@ -881,16 +1089,66 @@ def build_parser() -> argparse.ArgumentParser:
     for name, func, help_text in (
         ("evaluate", cmd_evaluate, "placebo and gate PASS/FAIL for a saved run"),
         ("report", cmd_run_report, "one-page report for a saved run"),
+        ("cost-sensitivity", cmd_cost_sensitivity, "tiered costs for a saved run (needs the approved tier table)"),
     ):
         p = sub.add_parser(name, help=help_text)
         _common(p)
-        p.add_argument("--run", required=True, help="run id (folder under --runs-dir)")
+        p.add_argument("--run", required=name != "evaluate", help="run id (folder under --runs-dir)")
+        if name == "cost-sensitivity":
+            p.add_argument("--tiers", help="tier table (default: protocol costs.tiered_sensitivity.approval_file)")
+        if name == "evaluate":
+            p.add_argument(
+                "--final",
+                action="store_true",
+                help="M5b: the one holdout evaluation (needs the owner's holdout_unlock.txt in --repo)",
+            )
+            p.add_argument("--repo", default=".", help="repository root that holds holdout_unlock.txt")
+            _dev_args(p)
+            _kronos_args(p)
         if name == "report":
             p.add_argument("--compare", help="another run id: exit 0 only if both runs have identical metrics")
         p.set_defaults(func=func)
     _add_model_commands(sub)
     _add_cloud_commands(sub)
+    _add_paper_commands(sub)
+    _add_final_report_command(sub)
     return parser
+
+
+def _add_final_report_command(sub: Any) -> None:
+    """final-report (M8)."""
+    p = sub.add_parser("final-report", help="M8 final report from whatever results exist (reads files only)")
+    _common(p)
+    _dev_args(p)
+    p.add_argument("--inventory", action="store_true", help="also count missing jobs (reads development data)")
+    p.add_argument("--paper-config", default="configs/paper.yaml")
+    p.add_argument("--repo", default=".", help="repository root (kill file)")
+    p.add_argument("--kronos-cache", default=paths.kronos_cache())
+    p.add_argument("--kronos-code", default=paths.kronos_code())
+    p.add_argument("--kronos-weights", default=paths.kronos_weights())
+    p.set_defaults(func=cmd_final_report)
+
+
+def _add_paper_commands(sub: Any) -> None:
+    """Paper run / paper kill (owner's M6 = BUILD_PLAN M7 build)."""
+    paper = sub.add_parser("paper", help="paper-trading bot (paper endpoint only; dry run by default)")
+    psub = paper.add_subparsers(dest="action", required=True)
+    p = psub.add_parser("run", help="one daily cycle after the close")
+    _common(p)
+    _dev_args(p)
+    _kronos_args(p)
+    p.add_argument("--paper-config", default="configs/paper.yaml", help="guardrails, kill switch, halt rules")
+    p.add_argument("--signal", choices=["ensemble", "fallback"], help="default: paper.yaml signal")
+    p.add_argument("--send", action="store_true", help="submit PAPER orders (default: dry run, no network)")
+    p.add_argument("--now", help="run time (ISO, timezone-aware; default: now) for tests and replays")
+    p.add_argument("--repo", default=".", help="repository root (unlock file, state dir, kill file)")
+    p.set_defaults(func=cmd_paper_run)
+    p = psub.add_parser("kill", help="engage the kill switch (flatten on the next run)")
+    _common(p)
+    p.add_argument("--paper-config", default="configs/paper.yaml")
+    p.add_argument("--repo", default=".")
+    p.add_argument("--reason", required=True, help="why (written into the kill file)")
+    p.set_defaults(func=cmd_paper_kill)
 
 
 def _add_model_commands(sub: Any) -> None:
@@ -914,6 +1172,11 @@ def _add_model_commands(sub: Any) -> None:
     p.add_argument("--kronos-code", default=paths.kronos_code(), help="pinned Kronos code (leakage re-checks)")
     p.add_argument("--kronos-weights", default=paths.kronos_weights(), help="pinned Kronos weights (leakage re-checks)")
     p.add_argument("--workers", type=int, default=4, help="parallel training processes")
+    p.add_argument(
+        "--no-train",
+        action="store_true",
+        help="use only saved positions and checkpoints; stop with the list of missing jobs instead of training",
+    )
     p.set_defaults(func=cmd_train)
 
 

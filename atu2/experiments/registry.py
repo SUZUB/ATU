@@ -10,6 +10,8 @@ Sharpe uses `trial_count()`.
 """
 
 import json
+import math
+import statistics
 import subprocess
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -89,3 +91,22 @@ class Registry:
         with self.path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(entry, sort_keys=True, default=str) + "\n")
         return entry
+
+
+SHARPE_KEYS = ("net_sharpe_central", "net_sharpe_at_central")
+
+
+def trial_sharpes(entries: list[dict[str, Any]]) -> dict[str, float]:
+    """
+    One annualised net Sharpe at the central cost per trial (config hash): the median over its
+    successful runs, the last entry per (trial, seed) counting once. Trials without a Sharpe are left out.
+    """
+    last: dict[tuple[str, int], float] = {}
+    for e in entries:
+        value = next((e["metrics"][k] for k in SHARPE_KEYS if k in e.get("metrics", {})), None)
+        if e.get("status") == "ok" and value is not None and not math.isnan(value):
+            last[(e["config_hash"], int(e.get("seed", 0)))] = float(value)
+    by_trial: dict[str, list[float]] = {}
+    for (h, _), v in last.items():
+        by_trial.setdefault(h, []).append(v)
+    return {h: float(statistics.median(v)) for h, v in by_trial.items()}

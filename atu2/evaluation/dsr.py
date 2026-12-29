@@ -64,3 +64,32 @@ def deflated_sharpe(returns: npt.ArrayLike, n_trials: int, var_sr_trials: float 
     v = max(sigma2 / (t - 1), float(var_sr_trials or 0.0))
     sr0 = expected_max_sharpe(n_trials, v)
     return float(_N.cdf((sr - sr0) * np.sqrt(t - 1) / np.sqrt(sigma2)))
+
+
+def min_sharpe_for_dsr(
+    n_obs: int,
+    n_trials: int,
+    trial_sharpe_std_annual: float,
+    level: float = 0.95,
+    periods_per_year: int = 252,
+) -> float:
+    """
+    Smallest annualised Sharpe whose deflated Sharpe probability reaches `level`, for normal
+    returns (skew 0, kurtosis 3) over `n_obs` periods, with the cross-trial spread of Sharpe
+    ratios `trial_sharpe_std_annual` (annual units) entering SR0 exactly as in deflated_sharpe.
+    Bisection on the annual Sharpe in [-1, 20]; precision 1e-10.
+    """
+    var_trials = (trial_sharpe_std_annual / np.sqrt(periods_per_year)) ** 2
+
+    def prob(sr_annual: float) -> float:
+        sr = sr_annual / np.sqrt(periods_per_year)
+        sigma2 = 1.0 + sr**2 / 2.0
+        v = max(sigma2 / (n_obs - 1), var_trials)
+        sr0 = expected_max_sharpe(n_trials, v)
+        return float(_N.cdf((sr - sr0) * np.sqrt(n_obs - 1) / np.sqrt(sigma2)))
+
+    lo, hi = -1.0, 20.0
+    while hi - lo > 1e-10:
+        mid = (lo + hi) / 2.0
+        lo, hi = (mid, hi) if prob(mid) < level else (lo, mid)
+    return hi

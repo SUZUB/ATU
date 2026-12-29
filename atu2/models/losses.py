@@ -13,9 +13,15 @@ that sum |w| <= max_gross. Then, per date,
     L = -sqrt(252) mean(net) / std(net) + lambda_turn mean|z_t - z_t-1| + lambda_corr |corr(gross, bench)|
 With c = b = lambda_turn = lambda_corr = 0 and no cap, L is minus the plain Sharpe of the
 vol-scaled portfolio (the papers' loss). Units: c and b as fractions (bps / 10 000).
+
+Optional terms from the reference papers, OFF by default and not used by the frozen plan (each would
+be a new trial): `cost_scale` multiplies c in the training loss only (e.g. 0.5); `softmin_weight` adds
+weight * (-softmin_k S_k), where S_k is the annualised Sharpe of block k and
+softmin = -tau log(mean_k exp(-S_k / tau)) is a smooth worst-window Sharpe (tau = softmin_temperature).
+At the defaults (1.0 and 0.0) both code paths are skipped, so the loss is bitwise unchanged.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import torch
 
@@ -32,6 +38,9 @@ class LossWeights:
     turnover_penalty: float
     corr_penalty: float
     max_gross: float = float("inf")
+    cost_scale: float = 1.0  # OFF at 1.0 (training-loss cost multiplier)
+    softmin_weight: float = 0.0  # OFF at 0.0 (smooth worst-window Sharpe term)
+    softmin_temperature: float = 1.0
 
 
 def portfolio_weights(z: torch.Tensor, lev: torch.Tensor, mask: torch.Tensor, max_gross: float) -> torch.Tensor:
@@ -67,6 +76,13 @@ def correlation(a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
     return (a * b).mean() / (a.pow(2).mean().sqrt() * b.pow(2).mean().sqrt() + EPS)
 
 
+def softmin_sharpe(net: torch.Tensor, temperature: float) -> torch.Tensor:
+    """Smooth minimum over blocks (rows of net, (K, T)) of the annualised block Sharpe."""
+    s = torch.stack([sharpe(row) for row in net])
+    k = torch.tensor(float(len(s)), dtype=s.dtype)
+    return -temperature * (torch.logsumexp(-s / temperature, dim=0) - torch.log(k))
+
+
 def portfolio_loss(
     z: torch.Tensor,
     *,
@@ -78,8 +94,11 @@ def portfolio_loss(
 ) -> torch.Tensor:
     """The training loss (scalar); see module docstring."""
     w = portfolio_weights(z, lev, mask, lw.max_gross)
-    net, gross = net_returns(w, ret.masked_fill(~mask, 0.0), lw)
+    costs = lw if lw.cost_scale == 1.0 else replace(lw, cost=lw.cost * lw.cost_scale)
+    net, gross = net_returns(w, ret.masked_fill(~mask, 0.0), costs)
     loss = -sharpe(net.reshape(-1))
+    if lw.softmin_weight:
+        loss = loss - lw.softmin_weight * softmin_sharpe(net, lw.softmin_temperature)
     if lw.turnover_penalty:
         m = (mask[:, 1:] & mask[:, :-1]).to(z.dtype)
         dz = (z[:, 1:] - z[:, :-1]).abs() * m
